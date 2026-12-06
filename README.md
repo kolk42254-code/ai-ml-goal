@@ -9,6 +9,8 @@ My journey learning **Python, AI and Machine Learning**: practice programs, smal
 | [mistakes.md](mistakes.md) | My mistakes log: fix rules I read before every test, and every mistake with its fix |
 | [p68_practice.py](p68_practice.py) | OOP practice: a `Bot` class (lap times, total, best lap) and a bank account class (deposit, withdraw, history) |
 | [todo.py](todo.py) | OOP practice: a `TodoList` class (add, mark done, show) |
+| [Loop.py](Loop.py) | My helper library: fixed loop helpers plus better max/min, list/dict tools, data types (`frozendict`, `SortedList`, `TTLCache`), decorators (`memoize`, `retry`) and AI/ML helpers. Works on Python 3.8 to 3.15 |
+| [test_loop.py](test_loop.py) | The tests for Loop.py (normal and edge cases, plus every example in its docstrings) |
 | [shop-bot](shop-bot) | **Sweet Crumbs**, an AI shop website: customers order with a cart or by chatting with a Gemini AI assistant, and the owner manages orders on a password-protected page |
 | [Projects_by_AI](Projects_by_AI) | Projects made with AI tools (see below) |
 
@@ -27,6 +29,13 @@ You need Python 3.
 ```bash
 python todo.py
 python p68_practice.py
+```
+
+Loop.py (no installs needed):
+
+```bash
+python Loop.py                    # speed check on your computer
+python -m unittest test_loop -v   # run all the tests
 ```
 
 Eye animations (they need numpy and Pillow):
