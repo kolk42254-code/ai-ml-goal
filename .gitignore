@@ -4,6 +4,8 @@
 .env
 .env.*
 !.env.example
+.crypto_ai_lab_key
+.crypto_ai_lab_key.tmp
 
 # Databases with private data (orders, phone numbers)
 *.db

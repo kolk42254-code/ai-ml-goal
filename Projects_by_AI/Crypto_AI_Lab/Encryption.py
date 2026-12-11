@@ -1,7 +1,7 @@
 """
 Crypto & AI Lab  -  encrypt, decrypt and crack messages (Pydroid 3 or desktop).
 
-Three tabs:
+Tabs:
   Encrypt  - 8 ciphers, live output, copy-ready prompts to test an AI.
   Decrypt  - auto-detects the cipher and ranks every guess with a tiny
              English "language model" (letter frequencies + common words).
@@ -10,26 +10,34 @@ Three tabs:
 
 Needs:  pip install cryptography   (only for the Fernet and Password modes;
         the other six ciphers work without it)
+
+Your Fernet keys are saved in a small file named .crypto_ai_lab_key in your
+home folder, so they stay the same between launches. The app shows the full
+path under the key. Anyone who can read that file can read your Fernet messages.
 """
 
 import base64
 import binascii
+import hashlib
+import importlib.util
 import math
 import os
+import queue
 import re
 import string
 import sys
+import threading
+import time
 import tkinter as tk
 from collections import Counter
 from tkinter import font as tkfont
 
-try:
-    from cryptography.fernet import Fernet, InvalidToken
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-    HAVE_CRYPTO = True
-except ImportError:          # the app still runs; the two AES modes are disabled
-    HAVE_CRYPTO = False
+# cryptography is loaded the first time it is needed (or in the background
+# after start-up), so the window opens faster. Without it the app still runs;
+# only the two AES modes are disabled.
+HAVE_CRYPTO = importlib.util.find_spec("cryptography") is not None
+_FERNET = None
+_CRYPTO_ERROR = None
 
 
 # =====================================================================
@@ -40,6 +48,14 @@ class CipherError(Exception):
     """A problem we can explain to the user in one sentence."""
 
 
+class NeedInput(CipherError):
+    """Not really an error: the user still has to type or paste something."""
+
+
+class WrongKey(CipherError):
+    """A valid key, just not the one this message was locked with."""
+
+
 MODES = ["Fernet", "Password", "Caesar", "Vigenère",
          "Atbash", "Morse", "Base64", "Hex"]
 
@@ -47,12 +63,12 @@ MODES = ["Fernet", "Password", "Caesar", "Vigenère",
 CIPHER_INFO = {
     "Fernet":   dict(full="Fernet (AES-128 + HMAC)", strength=100,
                      verdict="Infeasible without the key",
-                     how="Random 44-character key. The output changes on every "
-                         "keystroke because of a random IV - that is normal."),
+                     how="Uses your saved 44-character key. The output changes on "
+                         "every keystroke because of a random IV - that is normal."),
     "Password": dict(full="Password-based AES (PBKDF2 + Fernet)", strength=None,
                      verdict="Depends on your password",
-                     how="Your password is stretched into a key with 600,000 "
-                         "PBKDF2 rounds. Only as strong as the password."),
+                     how="Your password is stretched into a key with 600,000 PBKDF2 "
+                         "rounds, in the background. Only as strong as the password."),
     "Caesar":   dict(full="Caesar cipher", strength=12,
                      verdict="Instant - only 25 possible keys",
                      how="Moves every letter N places along the alphabet. "
@@ -79,28 +95,25 @@ CIPHER_INFO = {
                          "Anyone can decode it."),
 }
 
-# OWASP Password Storage Cheat Sheet value for PBKDF2-HMAC-SHA256
-PBKDF2_ITERATIONS = 600000
+PBKDF2_ITERATIONS = 600000   # OWASP Password Storage Cheat Sheet value for PBKDF2-HMAC-SHA256
 PW_PREFIX = "pw1."
-_KEY_CACHE = {}              # (password, salt) -> derived key, so typing stays fast
+_KEY_CACHE = {}              # (password, salt) -> key: each password is stretched only once
+
+_LOWER, _UPPER = string.ascii_lowercase, string.ascii_uppercase
+_CAESAR = [str.maketrans(_LOWER + _UPPER,
+                         _LOWER[s:] + _LOWER[:s] + _UPPER[s:] + _UPPER[:s])
+           for s in range(26)]
 
 
 def caesar(text, shift):
-    out = []
-    for ch in text:
-        if "a" <= ch <= "z":
-            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
-        elif "A" <= ch <= "Z":
-            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
-        else:
-            out.append(ch)
-    return "".join(out)
+    """Move every A-Z letter `shift` places (str.translate runs in C: fast)."""
+    return text.translate(_CAESAR[shift % 26])
 
 
 def vigenere(text, keyword, decrypt=False):
     shifts = [ord(c) - 97 for c in keyword.lower() if "a" <= c <= "z"]
     if not shifts:
-        raise CipherError("The Vigenère keyword needs at least one letter (A-Z).")
+        raise NeedInput("The Vigenère keyword needs at least one letter (A-Z).")
     out, i = [], 0
     for ch in text:
         if "a" <= ch <= "z":
@@ -116,8 +129,7 @@ def vigenere(text, keyword, decrypt=False):
     return "".join(out)
 
 
-_ATBASH = str.maketrans(string.ascii_lowercase + string.ascii_uppercase,
-                        string.ascii_lowercase[::-1] + string.ascii_uppercase[::-1])
+_ATBASH = str.maketrans(_LOWER + _UPPER, _LOWER[::-1] + _UPPER[::-1])
 
 
 def atbash(text):
@@ -179,7 +191,7 @@ def b64_encode(text):
 def b64_decode(code):
     compact = "".join(code.split())          # allow line-wrapped Base64
     if not compact:
-        raise CipherError("Nothing to decode.")
+        raise NeedInput("Nothing to decode.")
     try:
         data = base64.b64decode(compact, validate=True)   # strict: no silent skipping
     except (binascii.Error, ValueError):
@@ -196,7 +208,7 @@ def hex_decode(code):
     if compact.lower().startswith("0x"):
         compact = compact[2:]
     if not compact:
-        raise CipherError("Nothing to decode.")
+        raise NeedInput("Nothing to decode.")
     try:
         data = bytes.fromhex(compact)
     except ValueError:
@@ -214,59 +226,131 @@ def _bytes_to_text(data):
     return text
 
 
-# ---- Fernet (AES) ---------------------------------------------------
+# ---- Fernet keys: find and repair them in whatever was pasted -------
 
-def _need_crypto():
-    if not HAVE_CRYPTO:
-        raise CipherError("Install it first:  pip install cryptography")
+KEY_CHARS = set(string.ascii_letters + string.digits + "-_")
+_KEY_CHARS_LOOSE = KEY_CHARS | set("+/")     # standard-Base64 letters get converted
+_ZERO_WIDTH = dict.fromkeys((0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD), None)  # invisible
+_KEY_RE = re.compile(r"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{43}(?:=|(?![A-Za-z0-9_+/=-]))")
+
+
+def _looks_random(key):
+    """Real keys mix upper and lower case with digits or - _ (a 43-letter run of
+    plain words does not)."""
+    return (any(c.islower() for c in key) and any(c.isupper() for c in key)
+            and any(c.isdigit() or c in "-_+/" for c in key))
 
 
 def new_fernet_key():
-    _need_crypto()
-    return Fernet.generate_key().decode("ascii")
+    """Same format as Fernet.generate_key(): 32 random bytes, URL-safe Base64."""
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
 
 
-def _fernet(key):
-    _need_crypto()
-    key = key.strip()
-    if not key:
-        raise CipherError("Paste the Fernet key first.")
+def _repair_key(candidate):
+    """'+' '/' -> '-' '_' and put back the '=' that phone copying often drops."""
+    body = candidate.replace("+", "-").replace("/", "_").rstrip("=")
+    if len(body) != 43:
+        return None
+    key = body + "="
     try:
-        return Fernet(key.encode("utf-8"))
-    except (ValueError, TypeError):
-        raise CipherError("That is not a valid Fernet key "
-                          "(44 characters, usually ending in '=').")
+        return key if len(base64.urlsafe_b64decode(key)) == 32 else None
+    except (binascii.Error, ValueError):
+        return None
 
 
-def fernet_encrypt(text, key):
-    return _fernet(key).encrypt(text.encode("utf-8")).decode("ascii")
+def normalize_fernet_key(raw):
+    """Return the Fernet key inside `raw`: a bare key, 'Fernet key: ...', or a
+    whole AI prompt. Repairs a missing '=', spaces, line breaks and invisible
+    characters. Raises NeedInput/CipherError saying exactly what is wrong."""
+    text = raw.translate(_ZERO_WIDTH)
+    compact = "".join(text.split())
+    body = compact.rstrip("=")
+    if body and set(body) <= _KEY_CHARS_LOOSE:
+        found = [compact] if len(body) == 43 else []     # just a key (maybe line-wrapped)
+    else:                                                 # a key inside other text
+        found = ([k for k in _KEY_RE.findall(text) if _looks_random(k)] or
+                 [k for k in _KEY_RE.findall(compact) if _looks_random(k)])
+    keys = []
+    for cand in found:
+        key = _repair_key(cand)
+        if key and key not in keys:
+            keys.append(key)
+    if len(keys) == 1:
+        return keys[0]
+    if len(keys) > 1:
+        raise CipherError("That text has {} different keys in it - paste just "
+                          "one.".format(len(keys)))
+    raise _key_problem(compact, len(text.split()))
 
 
-def fernet_decrypt(token, key):
-    f = _fernet(key)
+def _key_problem(compact, words=1):
+    """Explain why `compact` (the paste without spaces) is not a usable key."""
+    if not compact:
+        return NeedInput("Paste the Fernet key (44 characters, ends with '=').")
+    if compact.startswith(PW_PREFIX):
+        return CipherError("That's a password-locked message, not a key. Choose "
+                           "Password and type the password instead.")
+    if compact.startswith("gAAAAA") and len(compact) > 60:
+        return CipherError("That's an encrypted message, not a key. The key is the "
+                           "44-character code that ends with '='.")
+    body = compact.rstrip("=")
+    bad = sorted(set(body) - _KEY_CHARS_LOOSE)
+    if bad and (len(compact) > 50 or words > 2):
+        return CipherError("No complete 44-character key found in that text. Copy "
+                           "just the key (the Copy key button is safest).")
+    if bad:
+        return CipherError("A Fernet key can't contain {}. Copy the key again (the "
+                           "Copy key button is safest).".format(
+                               " ".join(repr(c) for c in bad[:6])))
+    if len(body) < 43:
+        return NeedInput("Key too short: {} of 44 characters - part is missing. "
+                         "Finger-selecting often misses the ends; copy it "
+                         "again.".format(len(compact)))
+    return CipherError("Key too long: {} characters, but a Fernet key has 44. "
+                       "Paste only the key.".format(len(compact)))
+
+
+# ---- Fernet / password messages: find them, repair lost padding ------
+
+_TOKEN_RE = re.compile(r"gAAAAA[A-Za-z0-9_+/-]*=*")
+_PW_RE = re.compile(r"pw1\.([A-Za-z0-9_-]+)\.(gAAAAA[A-Za-z0-9_+/-]*=*)")
+
+
+def _repad(token):
+    token = token.rstrip("=")
+    return token + "=" * (-len(token) % 4)
+
+
+def _token_ok(token):
+    """Fernet layout: 0x80, 8-byte time, 16-byte IV, 16*n bytes data, 32-byte HMAC."""
     try:
-        plain = f.decrypt("".join(token.split()).encode("utf-8"))
-    except InvalidToken:
-        raise CipherError("Wrong key, or the token was changed/cut off.")
-    return _bytes_to_text(plain)
-
-
-_URLSAFE_RE = re.compile(r"^[A-Za-z0-9_\-]+={0,2}$")
-
-
-def looks_like_fernet(text):
-    t = "".join(text.split())
-    # smallest token: 1 version + 8 time + 16 IV + 16 data + 32 HMAC = 73 bytes = 100 chars
-    if len(t) < 100 or not _URLSAFE_RE.match(t):
-        return False
-    try:
-        raw = base64.urlsafe_b64decode(t)
+        raw = base64.urlsafe_b64decode(token)
     except (binascii.Error, ValueError):
         return False
-    return len(raw) >= 73 and raw[0] == 0x80      # 0x80 = Fernet version byte
+    return raw[:1] == b"\x80" and len(raw) >= 73 and (len(raw) - 57) % 16 == 0
 
 
-# ---- Password mode (PBKDF2 -> Fernet) -------------------------------
+def _both_forms(text):
+    t = text.translate(_ZERO_WIDTH)
+    return t, "".join(t.split())       # the 2nd form re-joins line-wrapped tokens
+
+
+def find_fernet_token(text):
+    """The Fernet token inside `text` (with lost '=' padding put back), or None.
+    Raises CipherError when a token is there but damaged."""
+    t, compact = _both_forms(text)
+    seen = _TOKEN_RE.findall(t) + _TOKEN_RE.findall(compact)
+    for tok in seen:
+        tok = _repad(tok)
+        if _token_ok(tok):
+            return tok
+    longest = max(seen, key=len) if seen else ""
+    if len(longest) >= 24:
+        raise CipherError("This looks like a Fernet message (starts with gAAAAA) but "
+                          "it is damaged or cut off ({} characters). Copy the whole "
+                          "message again.".format(len(longest)))
+    return None
+
 
 def _b64u(raw):
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -276,55 +360,141 @@ def _unb64u(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+def find_password_token(text):
+    """(salt, token) of a 'pw1.' password message inside `text`, or None.
+    Raises CipherError when one is there but damaged."""
+    t, compact = _both_forms(text)
+    if PW_PREFIX not in compact:
+        return None
+    matches = _PW_RE.findall(t) + _PW_RE.findall(compact)
+    for salt_part, tok in matches:
+        tok = _repad(tok)
+        try:
+            salt = _unb64u(salt_part)
+        except (binascii.Error, ValueError):
+            continue
+        if len(salt) == 16 and _token_ok(tok):
+            return salt, tok
+    if matches or compact.startswith(PW_PREFIX):
+        raise CipherError("This password message is damaged or cut off. Copy the "
+                          "whole message again (it starts with 'pw1.').")
+    return None
+
+
+# ---- Password -> key (slow on purpose) -------------------------------
+
 def key_is_cached(password, salt):
     return (password, salt) in _KEY_CACHE
 
 
 def derive_key(password, salt):
-    _need_crypto()
+    """PBKDF2-HMAC-SHA256 -> Fernet key. hashlib lets other threads run while
+    it works, so the GUI calls this from a background thread (no freezing)."""
     ck = (password, salt)
-    if ck not in _KEY_CACHE:
-        if len(_KEY_CACHE) > 32:
-            _KEY_CACHE.clear()
-        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
-                         salt=salt, iterations=PBKDF2_ITERATIONS)
-        _KEY_CACHE[ck] = base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
-    return _KEY_CACHE[ck]
+    key = _KEY_CACHE.get(ck)
+    if key is None:
+        # "surrogatepass": a half emoji from an old Tk still gives a stable key
+        raw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8", "surrogatepass"),
+                                  salt, PBKDF2_ITERATIONS, 32)
+        key = base64.urlsafe_b64encode(raw)
+        while len(_KEY_CACHE) >= 32:
+            _KEY_CACHE.pop(next(iter(_KEY_CACHE)), None)    # forget the oldest
+        _KEY_CACHE[ck] = key
+    return key
+
+
+# ---- Fernet (AES) ----------------------------------------------------
+
+def _crypto():
+    """The cryptography.fernet module, imported on first use."""
+    global _FERNET, _CRYPTO_ERROR
+    if _FERNET is None:
+        if not HAVE_CRYPTO:
+            raise CipherError("Fernet and Password modes need:  pip install cryptography")
+        if _CRYPTO_ERROR is None:
+            try:
+                from cryptography import fernet
+                _FERNET = fernet
+            except Exception as e:   # installed but broken (e.g. a wrong build)
+                _CRYPTO_ERROR = "The cryptography package failed to load: {}".format(e)
+        if _FERNET is None:
+            raise CipherError(_CRYPTO_ERROR)
+    return _FERNET
+
+
+def warm_up_crypto():
+    """Import cryptography and run one tiny encryption: the first use sets up
+    its AES/HMAC engine, which is slow. Called in a background thread at start."""
+    try:
+        f = _crypto().Fernet(new_fernet_key().encode("ascii"))
+        f.decrypt(f.encrypt(b"warm-up"))
+    except Exception:            # never matters: the real call reports problems
+        pass
+
+
+def fernet_encrypt(text, key):
+    f = _crypto().Fernet(normalize_fernet_key(key).encode("ascii"))
+    return f.encrypt(text.encode("utf-8")).decode("ascii")
+
+
+def fernet_open(text, keys):
+    """Open a Fernet message with the first key that works.
+    `keys`: one key or a list of keys. Returns (plaintext, key_used)."""
+    crypto = _crypto()
+    if find_password_token(text):
+        raise CipherError("This message is password-locked: choose Password (or "
+                          "Auto) and type the password.")
+    token = find_fernet_token(text)
+    if token is None:
+        raise CipherError("This is not a Fernet message (those start with gAAAAA).")
+    usable, problems = [], []
+    for k in ([keys] if isinstance(keys, str) else keys):
+        try:
+            k = normalize_fernet_key(k)
+        except CipherError as e:
+            if k.strip():
+                problems.append(e)
+            continue
+        if k not in usable:
+            usable.append(k)
+    if not usable:
+        if problems:
+            raise problems[0]           # say what is wrong with the key that was given
+        raise NeedInput("Fernet message found. Paste its key in the Fernet key box - "
+                        "without the key nobody can read it.")
+    for k in usable:
+        try:
+            plain = crypto.Fernet(k.encode("ascii")).decrypt(token.encode("ascii"))
+        except crypto.InvalidToken:
+            continue
+        return _bytes_to_text(plain), k
+    raise WrongKey("Wrong key: this message was locked with a different key. If "
+                   "someone else encrypted it, paste THEIR key.")
+
+
+def fernet_decrypt(text, key):
+    return fernet_open(text, key)[0]
 
 
 def password_encrypt(text, password, salt):
+    crypto = _crypto()
     if not password:
-        raise CipherError("Type a password in box 2 first.")
-    token = Fernet(derive_key(password, salt)).encrypt(text.encode("utf-8"))
+        raise NeedInput("Type a password in box 2 first.")
+    token = crypto.Fernet(derive_key(password, salt)).encrypt(text.encode("utf-8"))
     return PW_PREFIX + _b64u(salt) + "." + token.decode("ascii")
 
 
-def is_password_token(text):
-    return "".join(text.split()).startswith(PW_PREFIX)
-
-
-def parse_password_token(text):
-    """'pw1.<salt>.<fernet token>' -> (salt bytes, token str)."""
-    t = "".join(text.split())
-    if not t.startswith(PW_PREFIX):
-        raise CipherError("Not a password message (it should start with 'pw1.').")
-    parts = t[len(PW_PREFIX):].split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise CipherError("This password message is broken or cut off.")
-    try:
-        salt = _unb64u(parts[0])
-    except (binascii.Error, ValueError):
-        raise CipherError("This password message is broken (bad salt).")
-    return salt, parts[1]
-
-
 def password_decrypt(text, password):
-    salt, token = parse_password_token(text)
+    crypto = _crypto()
+    found = find_password_token(text)
+    if not found:
+        raise CipherError("Not a password message (those start with 'pw1.').")
+    salt, token = found
     if not password:
-        raise CipherError("Password-locked message: type the password to open it.")
+        raise NeedInput("Password-locked message: type the password to open it.")
     try:
-        plain = Fernet(derive_key(password, salt)).decrypt(token.encode("utf-8"))
-    except InvalidToken:
+        plain = crypto.Fernet(derive_key(password, salt)).decrypt(token.encode("ascii"))
+    except crypto.InvalidToken:
         raise CipherError("Wrong password, or the message was changed.")
     return _bytes_to_text(plain)
 
@@ -364,6 +534,14 @@ def password_strength(pw):
 # ---- one entry point per direction ----------------------------------
 
 def encrypt_text(mode, text, key="", password="", salt=b"", shift=3, keyword=""):
+    try:
+        return _encrypt(mode, text, key, password, salt, shift, keyword)
+    except UnicodeEncodeError:
+        raise CipherError("Your message has a broken character (half of an emoji?). "
+                          "Delete it and try again.")
+
+
+def _encrypt(mode, text, key, password, salt, shift, keyword):
     if mode == "Fernet":
         return fernet_encrypt(text, key)
     if mode == "Password":
@@ -431,36 +609,36 @@ said hello hi hey secret message meet me tonight attack dawn love friend code
 today tomorrow here where why yes ok please thanks thank am pm cat dog
 """.split())
 
-_PUNCT = set(".,'!?-:;\"()0123456789")
-_LOGP_LETTER = {c: math.log(0.80 * p) for c, p in EN_FREQ.items()}
-_LOGP_SPACE = math.log(0.16)
-_LOGP_NEWLINE = math.log(0.02)
-_LOGP_PUNCT = math.log(0.03 / len(_PUNCT))
+_PUNCT = ".,'!?-:;\"()0123456789"
+_LOGP = {}                                  # character -> log-probability
+for _c, _p in EN_FREQ.items():
+    _LOGP[_c] = _LOGP[_c.upper()] = math.log(0.80 * _p)
+_LOGP[" "] = math.log(0.16)
+for _c in "\n\r\t":
+    _LOGP[_c] = math.log(0.02)
+for _c in _PUNCT:
+    _LOGP[_c] = math.log(0.03 / len(_PUNCT))
 _LOGP_OTHER = math.log(0.0005)
 _LOGP_BAD = math.log(1e-6)
+_WORD_RE = re.compile(r"[a-z]+")
+SCORE_SAMPLE = 3000          # judging the first 3000 characters is plenty, and fast
 
 
 def english_score(text):
-    """Higher = more English-like. Typical English ~ -2.5, random letters ~ -4."""
+    """Higher = more English-like. Typical English ~ -2.5, random letters ~ -4.
+    Counts each distinct character once (Counter runs in C), so long texts
+    stay fast even on a phone."""
     if not text:
         return -20.0
+    sample = text[:SCORE_SAMPLE]
     total = 0.0
-    for ch in text:
-        lo = ch.lower()
-        if lo in _LOGP_LETTER:
-            total += _LOGP_LETTER[lo]
-        elif ch == " ":
-            total += _LOGP_SPACE
-        elif ch in "\n\r\t":
-            total += _LOGP_NEWLINE
-        elif ch in _PUNCT:
-            total += _LOGP_PUNCT
-        elif ch.isprintable():
-            total += _LOGP_OTHER
-        else:
-            total += _LOGP_BAD
-    score = total / len(text)
-    words = re.findall(r"[a-z]+", text.lower())
+    for ch, n in Counter(sample).items():
+        lp = _LOGP.get(ch)
+        if lp is None:
+            lp = _LOGP_OTHER if ch.isprintable() else _LOGP_BAD
+        total += n * lp
+    score = total / len(sample)
+    words = _WORD_RE.findall(sample.lower())
     if words:
         score += 1.2 * sum(w in COMMON_WORDS for w in words) / len(words)
     return score
@@ -501,13 +679,10 @@ def auto_decrypt(text, key="", password="", keyword=""):
     t = text.strip()
     if not t:
         return []
-    if is_password_token(t):
+    if find_password_token(t):
         return [Candidate("Password", "PBKDF2 + AES", password_decrypt(t, password), True)]
-    if looks_like_fernet(t):
-        if not key.strip():
-            raise CipherError("This is a Fernet (AES) token. Paste its key in the "
-                              "Fernet key box - without the key nobody can read it.")
-        return [Candidate("Fernet", "AES key", fernet_decrypt(t, key), True)]
+    if find_fernet_token(t):
+        return [Candidate("Fernet", "AES key", fernet_open(t, key)[0], True)]
 
     cands = []
 
@@ -576,39 +751,40 @@ def analyze_text(text):
         lines.append("Paste or type some text to analyze it.")
     else:
         try:
-            ranked = auto_decrypt(text)
-            best = ranked[0] if ranked else None
+            aes = bool(find_password_token(stripped) or find_fernet_token(stripped))
         except CipherError:
-            best = Candidate("Fernet", "AES", "", certain=True)
-            best.percent = 0
-        if is_password_token(stripped) or looks_like_fernet(stripped):
+            aes = True               # a damaged AES message is still AES
+        if aes:
+            best = Candidate("AES", "", "", certain=True)
             lines.append("AES token detected. Its characters are effectively random "
                          "(high entropy), so letter statistics reveal nothing. "
                          "Only the key/password opens it.")
-        elif best and best.method in ("Base64", "Hex", "Morse"):
-            lines.append("Looks like {} - an encoding, not encryption. Decoded it reads: "
-                         "\"{}\"".format(best.method, _preview(best.text, 60)))
-        elif n < 25:
-            lines.append("Only {} letters - too short for reliable statistics "
-                         "(25+ letters works better).".format(n))
-        elif ic >= 0.058:
-            lines.append("IC {:.3f} is close to English ({:.3f}): letters keep their "
-                         "natural pattern, so this is plain text or a one-alphabet "
-                         "cipher (Caesar / Atbash).".format(ic, IC_ENGLISH))
-        elif ic >= 0.045:
-            lines.append("IC {:.3f} is between English and random: typical of "
-                         "Vigenère with a short keyword.".format(ic))
         else:
-            lines.append("IC {:.3f} is near random ({:.3f}): Vigenère with a long "
-                         "keyword, or not a letter cipher.".format(ic, IC_RANDOM))
-        if best and best.method not in ("Fernet", "Password"):
-            if best.percent >= CONFIDENT_PCT:
+            ranked = auto_decrypt(stripped)
+            best = ranked[0] if ranked else None
+            if best and best.method in ("Base64", "Hex", "Morse"):
+                lines.append("Looks like {} - an encoding, not encryption. Decoded it "
+                             "reads: \"{}\"".format(best.method, _preview(best.text, 60)))
+            elif n < 25:
+                lines.append("Only {} letters - too short for reliable statistics "
+                             "(25+ letters works better).".format(n))
+            elif ic >= 0.058:
+                lines.append("IC {:.3f} is close to English ({:.3f}): letters keep their "
+                             "natural pattern, so this is plain text or a one-alphabet "
+                             "cipher (Caesar / Atbash).".format(ic, IC_ENGLISH))
+            elif ic >= 0.045:
+                lines.append("IC {:.3f} is between English and random: typical of "
+                             "Vigenère with a short keyword.".format(ic))
+            else:
+                lines.append("IC {:.3f} is near random ({:.3f}): Vigenère with a long "
+                             "keyword, or not a letter cipher.".format(ic, IC_RANDOM))
+            if best and best.percent >= CONFIDENT_PCT:
                 lines.append("Best guess: {}  ->  \"{}\"  (English score {}%)".format(
                     best.label(), _preview(best.text, 60), best.percent))
-            else:
-                lines.append("No simple cipher fits well (best try: {} at {}%). It may be "
-                             "Vigenère without its keyword, or something this app doesn't "
-                             "know.".format(best.label(), best.percent))
+            elif best:
+                lines.append("No simple cipher fits well (best try: {} at {}%). It may "
+                             "be Vigenère without its keyword, or something this app "
+                             "doesn't know.".format(best.label(), best.percent))
     return dict(chars=total, letters=n, unique=len(chars), entropy=entropy,
                 ic=ic, freq=freq, best=best, verdict="\n\n".join(lines))
 
@@ -633,7 +809,163 @@ def ai_prompt(mode, ciphertext, key_desc, with_key):
 
 
 # =====================================================================
-#  PART 4 - GUI
+#  PART 4 - SAVED KEYS AND BACKGROUND WORK (no drawing here)
+# =====================================================================
+
+KEY_FILE_NAME = ".crypto_ai_lab_key"
+MAX_SAVED_KEYS = 8
+
+
+def key_file_path():
+    """In your home folder. On Android (Pydroid 3) that folder is private to the
+    app, so other apps can't read the key. Never written to shared storage."""
+    home = os.path.expanduser("~")
+    if home and home != "~" and os.path.isdir(home) and os.access(home, os.W_OK):
+        return os.path.join(home, KEY_FILE_NAME)
+    return None
+
+
+class KeyRing:
+    """Your current Fernet key plus a few older (or friends') keys, saved
+    between launches. Decrypt tries all of them, so old messages still open."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.keys = []
+        self.saved = False
+
+    @classmethod
+    def load(cls, path=None):
+        ring = cls(path if path is not None else key_file_path())
+        if ring.path and os.path.exists(ring.path):
+            try:
+                with open(ring.path, encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            key = normalize_fernet_key(line)
+                        except CipherError:
+                            continue          # comment line or damaged line
+                        if key not in ring.keys:
+                            ring.keys.append(key)
+            except OSError:
+                pass
+        if not ring.keys:
+            ring.keys.append(new_fernet_key())
+        del ring.keys[MAX_SAVED_KEYS:]
+        ring.save()
+        return ring
+
+    @property
+    def current(self):
+        return self.keys[0]
+
+    def use(self, key):
+        """Encrypt with `key` from now on (the previous key is kept)."""
+        if key in self.keys:
+            self.keys.remove(key)
+        self.keys.insert(0, key)
+        del self.keys[MAX_SAVED_KEYS:]
+        return self.save()
+
+    def remember(self, key):
+        """Keep a key that opened a message (e.g. a friend's) for next time."""
+        if key not in self.keys:
+            self.keys.insert(1, key)
+            del self.keys[MAX_SAVED_KEYS:]
+            self.save()
+
+    def save(self):
+        """Write a new file, then swap it in: a crash mid-write can't lose your keys.
+        The file is created readable by you only (mode 600)."""
+        self.saved = False
+        if not self.path:
+            return False
+        tmp = self.path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("# Crypto & AI Lab - the first key is your current key. "
+                        "Keep this file secret!\n")
+                f.write("\n".join(self.keys) + "\n")
+            os.replace(tmp, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+            self.saved = True
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return self.saved
+
+
+class KeyWorker:
+    """Runs the slow password -> key step in a background thread, so the
+    window (and the phone keyboard) never freeze. Only the newest request
+    waits in line; older ones are dropped."""
+
+    def __init__(self, root, on_ready):
+        self.root, self.on_ready = root, on_ready
+        self.busy = None              # (password, salt) being worked on
+        self.waiting = None
+        self.failed = None            # a job that raised; the caller shows the error
+        self.results = queue.Queue()
+        self.polling = False
+
+    def request(self, password, salt):
+        job = (password, salt)
+        if key_is_cached(password, salt) or job in (self.busy, self.failed):
+            return
+        if self.busy is None:
+            self._start(job)
+        else:
+            self.waiting = job
+
+    def _start(self, job):
+        self.busy = job
+        threading.Thread(target=self._run, args=job, daemon=True).start()
+        if not self.polling:
+            self.polling = True
+            self.root.after(40, self._poll)
+
+    def _run(self, password, salt):
+        try:
+            derive_key(password, salt)
+        except Exception:
+            pass                      # not cached -> _poll marks the job as failed
+        finally:
+            self.results.put(True)
+
+    def _poll(self):
+        finished = False
+        while True:
+            try:
+                self.results.get_nowait()
+                finished = True
+            except queue.Empty:
+                break
+        if finished:
+            if self.busy and not key_is_cached(*self.busy):
+                self.failed = self.busy
+            self.busy = None
+            job, self.waiting = self.waiting, None
+            if job and not key_is_cached(*job):
+                self._start(job)          # polling is still on, so no 2nd timer
+        if self.busy is None:
+            self.polling = False
+        else:
+            try:
+                self.root.after(40, self._poll)
+            except tk.TclError:           # window already closed
+                self.polling = False
+        if finished:
+            self.on_ready()
+
+
+# =====================================================================
+#  PART 5 - GUI
 # =====================================================================
 
 # Catppuccin Mocha palette
@@ -643,7 +975,7 @@ OVER0, SUBTEXT, TEXT = "#6c7086", "#a6adc8", "#cdd6f4"
 BLUE, LAVENDER, GREEN = "#89b4fa", "#b4befe", "#a6e3a1"
 YELLOW, PEACH, RED, MAUVE, TEAL = "#f9e2af", "#fab387", "#f38ba8", "#cba6f7", "#94e2d5"
 
-BUTTON_STYLES = {            # kind -> (background, text, hover)
+BUTTON_STYLES = {            # kind -> (background, text, pressed/hover)
     "primary": (BLUE, CRUST, LAVENDER),
     "success": (GREEN, CRUST, "#c6f0c2"),
     "warn":    (PEACH, CRUST, "#fcd0b0"),
@@ -652,7 +984,18 @@ BUTTON_STYLES = {            # kind -> (background, text, hover)
     "danger":  (SURF0, RED, SURF1),
 }
 STATUS_COLORS = {"info": BLUE, "ok": GREEN, "warn": PEACH, "error": RED}
-IS_ANDROID = hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
+
+
+def _detect_android():
+    if hasattr(sys, "getandroidapilevel"):
+        return True
+    if "ANDROID_ROOT" in os.environ or "ANDROID_DATA" in os.environ:
+        return True
+    where = ((sys.executable or "") + " " + (sys.prefix or "")).lower()
+    return "pydroid" in where or "/data/user/" in where or "/data/data/" in where
+
+
+IS_ANDROID = _detect_android()
 
 
 def meter_color(value):
@@ -682,6 +1025,8 @@ class ScrollPage(tk.Frame):
         self.body.bind("<Configure>", self._sync)
         self.canvas.bind("<Configure>", self._sync)
         self._drag_y = 0
+        self._pending = 0
+        self._drag_job = None
 
     def _sync(self, event=None):
         w = self.canvas.winfo_width()
@@ -691,6 +1036,10 @@ class ScrollPage(tk.Frame):
 
     def scroll(self, pixels):
         self.canvas.yview_scroll(int(pixels), "units")
+
+    def add_keyboard_room(self, height):
+        """Empty space at the bottom, so any box can be scrolled above a phone keyboard."""
+        tk.Frame(self.body, bg=BG, height=height).pack(side="bottom", fill="x")
 
     def enable_drag(self, widget=None):
         """Finger-drag scrolling on frames/labels (not on inputs or buttons)."""
@@ -703,16 +1052,48 @@ class ScrollPage(tk.Frame):
 
     def _drag_start(self, e):
         self._drag_y = e.y_root
+        self._pending = 0
 
     def _drag_move(self, e):
-        dy = e.y_root - self._drag_y
+        # Many touch events arrive per second; redraw at most once per frame.
+        self._pending += e.y_root - self._drag_y
+        self._drag_y = e.y_root
+        if self._drag_job is None:
+            self._drag_job = self.after(25, self._apply_drag)
+
+    def _apply_drag(self):
+        self._drag_job = None
+        dy, self._pending = self._pending, 0
         if dy:
             self.scroll(-dy)
-            self._drag_y = e.y_root
+
+    def show_widget(self, widget, prefer_top=False):
+        """Scroll so `widget` is visible. prefer_top moves it to the upper part
+        of the page, where a phone keyboard can't cover it."""
+        try:
+            self.update_idletasks()
+            view_h = self.canvas.winfo_height()
+            total = max(1, self.body.winfo_reqheight(), view_h)
+            top = self.canvas.canvasy(0)
+            y = widget.winfo_rooty() - self.body.winfo_rooty()
+            h = widget.winfo_height()
+        except tk.TclError:
+            return
+        if prefer_top:
+            if top <= y <= top + view_h * 0.35:
+                return
+            target = y - view_h * 0.10
+        elif y < top + 8:
+            target = y - 8
+        elif y + h > top + view_h - 8:
+            target = min(y - 8, y + h - view_h + 8)
+        else:
+            return
+        self.canvas.yview_moveto(max(0.0, target) / total)
 
 
 class CryptoLabApp:
-    def __init__(self, root):
+    def __init__(self, root, ring=None):
         self.root = root
         root.title("Crypto & AI Lab")
         root.configure(bg=BG)
@@ -736,18 +1117,27 @@ class CryptoLabApp:
         self.f_mono_small = (mono, 8)
 
         self._jobs = {}
-        self._status_from_cipher = False
-        self.fernet_key = new_fernet_key() if HAVE_CRYPTO else ""
+        self._built = set()           # tabs are built the first time you open them
+        self._inputs = set()          # editable boxes (for the phone keyboard helpers)
+        self._status = None
+        self._enc_memo = self._dec_memo = self._ana_memo = None
+        self._enc_waiting = self._dec_waiting = False
+        self._enc_problem = False
+        self._had_focus = False
+        self._max_h = self._last_w = 0
+        self._kb_open = False
+        self._new_key_tap = 0.0
+        self.ring = ring if ring is not None else KeyRing.load()
         self._salt, self._salt_pw = os.urandom(16), None
+        self.worker = KeyWorker(root, self._on_key_ready)
 
         # shared state (survives tab switches)
         self.enc_mode = tk.StringVar(value="Fernet" if HAVE_CRYPTO else "Caesar")
         self.enc_shift = tk.IntVar(value=7)
         self.enc_pw = tk.StringVar()
-        self.enc_show_pw = tk.BooleanVar(value=False)
         self.enc_keyword = tk.StringVar(value="LEMON")
         self.dec_mode = tk.StringVar(value="Auto")
-        self.dec_key = tk.StringVar(value=self.fernet_key)
+        self.dec_key = tk.StringVar(value=self.ring.current)
         self.dec_pw = tk.StringVar()
         self.dec_keyword = tk.StringVar()
         self.dec_shift = tk.IntVar(value=7)
@@ -755,34 +1145,31 @@ class CryptoLabApp:
         self._build_header()
         self._build_status()      # packed at the bottom before the pages so it stays visible
         self._build_tabs()
-
-        self.pages = {}
         self.page_host = tk.Frame(root, bg=BG)
         self.page_host.pack(fill="both", expand=True)
-        for name in ("enc", "dec", "ana"):
-            self.pages[name] = ScrollPage(self.page_host)
-        self._build_encrypt(self.pages["enc"].body)
-        self._build_decrypt(self.pages["dec"].body)
-        self._build_analyze(self.pages["ana"].body)
-        for page in self.pages.values():
-            page.enable_drag()
+        self.pages = {name: ScrollPage(self.page_host) for name in ("enc", "dec", "ana")}
 
         root.bind_all("<MouseWheel>", self._on_wheel)
         root.bind_all("<Button-4>", self._on_wheel)
         root.bind_all("<Button-5>", self._on_wheel)
+        if IS_ANDROID:
+            root.bind("<Configure>", self._on_root_resize, add="+")
 
         self.enc_pw.trace_add("write", lambda *a: self._on_password_typed())
         self.enc_keyword.trace_add("write", lambda *a: self._later("enc", 150, self.encrypt_now))
-        for var in (self.dec_key, self.dec_pw, self.dec_keyword):
-            var.trace_add("write", lambda *a: self._later("dec", 400, self.decrypt_now))
+        self.dec_key.trace_add("write", lambda *a: self._on_dec_key_changed())
+        self.dec_pw.trace_add("write", lambda *a: self._later("dec", 600, self.decrypt_now))
+        self.dec_keyword.trace_add("write", lambda *a: self._later("dec", 300, self.decrypt_now))
 
         self.current = None
         self.show_tab("enc")
         self.on_enc_mode()
-        self.on_dec_mode()
         if not HAVE_CRYPTO:
             self.set_status("Fernet/Password need:  pip install cryptography  "
                             "(other ciphers work now).", "warn")
+        elif not self.ring.saved:
+            self.set_status("Couldn't save your key on this device - copy it "
+                            "somewhere safe.", "warn")
 
     # ------------------------------------------------------------ helpers
     def _later(self, name, ms, fn):
@@ -790,33 +1177,47 @@ class CryptoLabApp:
         job = self._jobs.pop(name, None)
         if job:
             self.root.after_cancel(job)
-        self._jobs[name] = self.root.after(ms, lambda: (self._jobs.pop(name, None), fn()))
+
+        def run():
+            self._jobs.pop(name, None)
+            fn()
+        self._jobs[name] = self.root.after(ms, run)
 
     def close(self):
-        for job in self._jobs.values():
-            self.root.after_cancel(job)
+        for job in list(self._jobs.values()):
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
         self._jobs.clear()
         self.root.destroy()
 
     def set_status(self, msg, kind="info"):
+        if self._status == (msg, kind):
+            return
+        self._status = (msg, kind)
         self.status_dot.config(fg=STATUS_COLORS.get(kind, BLUE))
         self.status_lbl.config(text=msg, fg=TEXT if kind == "info" else STATUS_COLORS[kind])
 
     def button(self, parent, text, cmd, kind="neutral", small=False):
         bg, fg, hover = BUTTON_STYLES[kind]
         b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
-                      activebackground=hover, activeforeground=fg, relief="flat",
-                      bd=0, highlightthickness=0, font=self.f_small if small else self.f_btn,
-                      padx=10, pady=4 if small else 8)
-        b.bind("<Enter>", lambda e: b.config(bg=hover))
-        b.bind("<Leave>", lambda e: b.config(bg=bg))
+                      # on a touch screen the "mouse" stays where you tapped, so a
+                      # hover colour would stick; give a short flash instead
+                      activebackground=bg if IS_ANDROID else hover,
+                      activeforeground=fg, relief="flat", bd=0, highlightthickness=0,
+                      font=self.f_small if small else self.f_btn,
+                      padx=10, pady=5 if small else 9, takefocus=0)
+        if IS_ANDROID:
+            b.bind("<ButtonPress-1>", lambda e: b.config(bg=hover), add="+")
+            b.bind("<ButtonRelease-1>",
+                   lambda e: b.after(120, lambda: b.config(bg=bg)), add="+")
         return b
 
     def card(self, parent, title, accent=BLUE):
-        border = tk.Frame(parent, bg=SURF0)
-        border.pack(fill="x", pady=(0, 10))
-        inner = tk.Frame(border, bg=MANTLE, padx=10, pady=8)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        inner = tk.Frame(parent, bg=MANTLE, padx=10, pady=8, highlightthickness=1,
+                         highlightbackground=SURF0, highlightcolor=SURF0)
+        inner.pack(fill="x", pady=(0, 10))
         head = tk.Frame(inner, bg=MANTLE)
         head.pack(fill="x", pady=(0, 7))
         tk.Frame(head, bg=accent, width=4, height=16).pack(side="left", padx=(0, 8))
@@ -827,9 +1228,20 @@ class CryptoLabApp:
         return tk.Label(parent, text=text, bg=kw.pop("bg", MANTLE), fg=fg,
                         font=font or self.f_small, justify="left", anchor="w", **kw)
 
-    def auto_wrap(self, lbl, margin=8):
-        lbl.master.bind("<Configure>",
-                        lambda e: lbl.config(wraplength=max(120, e.width - margin)), add="+")
+    def auto_wrap(self, lbl, slack=4):
+        """Wrap a label to the width its parent really gives it (the parent's
+        padding and border are subtracted, so no words are cut off at the edge)."""
+        parent = lbl.master
+
+        def px(widget, option):
+            try:
+                return int(float(str(widget.cget(option))))
+            except (tk.TclError, ValueError):
+                return 0
+        used = (2 * (px(parent, "padx") + px(parent, "highlightthickness") + px(parent, "bd"))
+                + 2 * px(lbl, "padx") + slack)
+        parent.bind("<Configure>",
+                    lambda e: lbl.config(wraplength=max(80, e.width - used)), add="+")
 
     def text_box(self, parent, height, mono=False, readonly=False, fg=TEXT, bg=SURF0, wrap="word"):
         t = tk.Text(parent, height=height, bg=bg, fg=fg, insertbackground=TEXT,
@@ -838,21 +1250,69 @@ class CryptoLabApp:
                     highlightthickness=1, highlightbackground=SURF1, highlightcolor=BLUE,
                     selectbackground=SURF2, selectforeground=TEXT)
         if readonly:
-            t.config(state="disabled")
+            t.config(state="disabled", takefocus=0)
+        else:
+            self._register_input(t)
         return t
 
     def entry(self, parent, var, mono=False, show=""):
-        return tk.Entry(parent, textvariable=var, show=show, bg=SURF0, fg=TEXT,
-                        insertbackground=TEXT, relief="flat", bd=0,
-                        font=self.f_mono if mono else self.f_body,
-                        highlightthickness=1, highlightbackground=SURF1, highlightcolor=BLUE,
-                        readonlybackground=SURF0, disabledbackground=SURF0)
+        e = tk.Entry(parent, textvariable=var, show=show, bg=SURF0, fg=TEXT,
+                     insertbackground=TEXT, relief="flat", bd=0,
+                     font=self.f_mono if mono else self.f_body,
+                     highlightthickness=1, highlightbackground=SURF1, highlightcolor=BLUE)
+        self._register_input(e)
+        return e
 
-    def slider(self, parent, var, cmd):
-        return tk.Scale(parent, from_=1, to=25, orient="horizontal", variable=var,
-                        command=cmd, bg=MANTLE, fg=TEXT, troughcolor=SURF0,
-                        activebackground=LAVENDER, highlightthickness=0, bd=0,
-                        showvalue=False, sliderrelief="flat", sliderlength=30, width=16)
+    def field(self, parent, title, var, show="", mono=False, extra=()):
+        """Title row (with small buttons on the right) + entry box."""
+        box = tk.Frame(parent, bg=MANTLE)
+        top = tk.Frame(box, bg=MANTLE)
+        top.pack(fill="x")
+        self.label(top, title, fg=SUBTEXT).pack(side="left")
+        e = self.entry(box, var, mono=mono, show=show)
+        for text, cmd in reversed(extra):
+            self.button(top, text, cmd, "ghost", small=True).pack(side="right", padx=(4, 0))
+        if show:
+            flag = tk.BooleanVar(value=False)
+            tk.Checkbutton(top, text="show", variable=flag,
+                           command=lambda: e.config(show="" if flag.get() else show),
+                           bg=MANTLE, fg=SUBTEXT, selectcolor=SURF0, activebackground=MANTLE,
+                           activeforeground=TEXT, highlightthickness=0, bd=0,
+                           font=self.f_small, takefocus=0).pack(side="right", padx=(4, 0))
+        e.pack(fill="x", ipady=6, pady=(3, 0))
+        return box, e
+
+    def shift_control(self, parent, var, on_change, undo=False):
+        """'Shift +7' with a slider and big -/+ buttons (sliders are fiddly on phones)."""
+        box = tk.Frame(parent, bg=MANTLE)
+        top = tk.Frame(box, bg=MANTLE)
+        top.pack(fill="x")
+        self.label(top, "Shift to undo" if undo else "Shift", fg=SUBTEXT).pack(side="left")
+        value = self.label(top, "", fg=GREEN, font=self.f_big)
+        value.pack(side="right")
+        row = tk.Frame(box, bg=MANTLE)
+        row.pack(fill="x", pady=(2, 0))
+
+        def refresh():
+            value.config(text=("-{}" if undo else "+{}").format(var.get()))
+
+        def changed(*_):
+            refresh()
+            on_change()
+
+        def step(d):
+            var.set(min(25, max(1, var.get() + d)))
+            changed()
+
+        self.button(row, "−", lambda: step(-1), "ghost").pack(side="left")
+        tk.Scale(row, from_=1, to=25, orient="horizontal", variable=var, command=changed,
+                 bg=BLUE, fg=TEXT, troughcolor=SURF0, activebackground=LAVENDER,
+                 highlightthickness=0, bd=0, showvalue=False, sliderrelief="flat",
+                 sliderlength=30, width=18, takefocus=0).pack(
+            side="left", fill="x", expand=True, padx=8)
+        self.button(row, "+", lambda: step(1), "ghost").pack(side="left")
+        refresh()
+        return box, refresh
 
     @staticmethod
     def set_text(widget, text):
@@ -869,8 +1329,7 @@ class CryptoLabApp:
         return widget.get("1.0", "end-1c")
 
     def watch_text(self, widget, callback):
-        """Fire on ANY change (typing, paste menu, programmatic insert),
-        not only on key release - fixes stale output after a menu paste."""
+        """Fire on ANY change (typing, paste menu, programmatic insert)."""
         def on_modified(event=None):
             if widget.edit_modified():
                 widget.edit_modified(False)
@@ -889,14 +1348,15 @@ class CryptoLabApp:
         def restyle():
             for name, b in buttons.items():
                 on = name == var.get()
-                b.config(bg=BLUE if on else SURF0, fg=CRUST if on else TEXT,
-                         activebackground=LAVENDER if on else SURF1,
+                bg = BLUE if on else SURF0
+                b.config(bg=bg, fg=CRUST if on else TEXT,
+                         activebackground=bg if IS_ANDROID else (LAVENDER if on else SURF1),
                          activeforeground=CRUST if on else TEXT)
 
         for i, name in enumerate(options):
             b = tk.Button(grid, text=name, command=lambda n=name: pick(n), relief="flat",
-                          bd=0, highlightthickness=0, font=self.f_chip, pady=7,
-                          disabledforeground=OVER0)
+                          bd=0, highlightthickness=0, font=self.f_chip, pady=8,
+                          disabledforeground=OVER0, takefocus=0)
             b.grid(row=i // cols, column=i % cols, sticky="ew", padx=2, pady=2)
             buttons[name] = b
         for c in range(cols):
@@ -910,17 +1370,28 @@ class CryptoLabApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self.root.update()          # keeps the clipboard filled on some platforms
         self.set_status(msg, "ok")
 
-    def paste_into(self, widget):
+    def clipboard(self):
         try:
-            clip = self.root.clipboard_get()
+            return self.root.clipboard_get()
         except tk.TclError:
             self.set_status("Clipboard is empty.", "warn")
+            return None
+
+    def paste_into(self, widget):
+        clip = self.clipboard()
+        if clip is None:
             return
         self.set_text(widget, clip)     # <<Modified>> triggers the live update
         self.set_status("Pasted {} characters.".format(len(clip)), "ok")
+
+    def paste_var(self, var, strip_all=True):
+        clip = self.clipboard()
+        if clip is None:
+            return
+        var.set(clip.strip() if strip_all else clip.strip("\r\n"))
+        self.set_status("Pasted.", "ok")
 
     def _on_wheel(self, e):
         page = self.pages.get(self.current)
@@ -936,6 +1407,60 @@ class CryptoLabApp:
         else:
             step = -60 if e.delta > 0 else 60
         page.scroll(step)
+
+    # ------------------------------------------------- phone keyboard helpers
+    def _register_input(self, widget):
+        self._inputs.add(widget)
+        widget.bind("<FocusIn>",
+                    lambda e: self._later("reveal", 300, lambda: self._reveal(widget)), add="+")
+        if IS_ANDROID:
+            widget.bind("<ButtonPress-1>", lambda e: self._remember_focus(widget), add="+")
+            widget.bind("<ButtonRelease-1>", lambda e: self._tap_input(widget), add="+")
+
+    def _focused(self):
+        try:
+            return self.root.focus_get()
+        except (KeyError, tk.TclError):
+            return None
+
+    def _remember_focus(self, widget):
+        self._had_focus = self._focused() is widget
+
+    def _tap_input(self, widget):
+        # Tapping a box that already has focus makes no new FocusIn event, so the
+        # keyboard may not come back after you hid it. Re-focus to make one.
+        if self._had_focus and not self._kb_open:
+            self.root.focus_set()
+        widget.focus_set()
+
+    def _reveal(self, widget):
+        page = self.pages.get(self.current)
+        if page is None or not str(widget).startswith(str(page.body) + "."):
+            return                          # the box is on another tab now
+        try:
+            if widget.winfo_ismapped():
+                page.show_widget(widget, prefer_top=IS_ANDROID)
+        except tk.TclError:
+            pass
+
+    def _on_root_resize(self, event):
+        """Android: the window shrinks when the keyboard opens (on most phones)."""
+        if event.widget is not self.root:
+            return
+        if event.width != self._last_w:          # rotated: start measuring again
+            self._last_w, self._max_h = event.width, event.height
+        self._max_h = max(self._max_h, event.height)
+        kb_open = event.height < self._max_h * 0.85
+        if kb_open == self._kb_open:
+            return
+        self._kb_open = kb_open
+        focused = self._focused()
+        if focused not in self._inputs:
+            return
+        if kb_open:
+            self._later("reveal", 200, lambda: self._reveal(focused))
+        else:
+            self.root.focus_set()   # keyboard closed: drop focus so the next tap opens it
 
     # ------------------------------------------------------------ chrome
     def _build_header(self):
@@ -955,7 +1480,8 @@ class CryptoLabApp:
             col = tk.Frame(bar, bg=BG)
             col.pack(side="left", fill="x", expand=True, padx=2)
             b = tk.Button(col, text=text, command=lambda k=key: self.show_tab(k),
-                          relief="flat", bd=0, highlightthickness=0, font=self.f_tab, pady=8)
+                          relief="flat", bd=0, highlightthickness=0, font=self.f_tab,
+                          pady=9, takefocus=0)
             b.pack(fill="x")
             line = tk.Frame(col, height=3, bg=SURF0)
             line.pack(fill="x")
@@ -972,22 +1498,42 @@ class CryptoLabApp:
         self.status_lbl.pack(side="left", fill="x", expand=True, padx=(6, 0))
         bar.bind("<Configure>", lambda e: self.status_lbl.config(wraplength=max(150, e.width - 50)))
 
+    def _ensure_page(self, key):
+        """Build a tab the first time it is opened (faster start-up)."""
+        if key in self._built:
+            return
+        self._built.add(key)
+        page = self.pages[key]
+        {"enc": self._build_encrypt, "dec": self._build_decrypt,
+         "ana": self._build_analyze}[key](page.body)
+        if IS_ANDROID:
+            page.add_keyboard_room(int(self.root.winfo_screenheight() * 0.4))
+        page.enable_drag()
+        if key == "dec":
+            self.on_dec_mode(run=False)
+            self._update_key_hint()
+
     def show_tab(self, key):
+        self._ensure_page(key)
+        if self.current != key and self._focused() in self._inputs:
+            # a hidden box would keep the focus; then tapping it later makes no
+            # FocusIn event and the phone keyboard may not appear
+            self.root.focus_set()
         for name, page in self.pages.items():
-            page.pack_forget()
+            if name != key:
+                page.pack_forget()
         self.pages[key].pack(fill="both", expand=True)
         self.current = key
         for name, (b, line) in self.tab_widgets.items():
             on = name == key
             b.config(bg=SURF0 if on else BG, fg=BLUE if on else SUBTEXT,
-                     activebackground=SURF1, activeforeground=BLUE)
+                     activebackground=SURF0 if on else BG, activeforeground=BLUE)
             line.config(bg=BLUE if on else SURF0)
         if key == "enc" and hasattr(self, "enc_how"):
-            info = CIPHER_INFO[self.enc_mode.get()]
-            self.set_status("{}: {}.".format(info["full"], info["verdict"]), "info")
+            self._cipher_status()
         elif key == "dec" and not self.get_text(self.dec_in).strip():
-            self.set_status("Paste a ciphertext, or use → Test in Decrypt on the "
-                            "Encrypt tab.", "info")
+            self.set_status("Paste an encrypted message, or use → Test in Decrypt on "
+                            "the Encrypt tab.", "info")
         elif key == "ana":
             self.set_status("Paste any text to see its fingerprint and letter chart.", "info")
             self.analyze_now()
@@ -1020,9 +1566,11 @@ class CryptoLabApp:
         self.enc_keypanels = {}
 
         p = tk.Frame(c2, bg=MANTLE)
-        self.enc_key_entry = self.entry(p, tk.StringVar(value=self.fernet_key), mono=True)
-        self.enc_key_entry.config(state="readonly", fg=RED, font=self.f_mono_small)
-        self.enc_key_entry.pack(fill="x", ipady=5)
+        self.enc_key_lbl = tk.Label(p, text=self.ring.current, bg=SURF0, fg=RED,
+                                    font=self.f_mono_small, anchor="w", justify="left",
+                                    padx=8, pady=7)
+        self.enc_key_lbl.pack(fill="x")
+        self.auto_wrap(self.enc_key_lbl)
         row = tk.Frame(p, bg=MANTLE)
         row.pack(fill="x", pady=(6, 0))
         for i, (txt, cmd) in enumerate((("❖ Copy key", self.copy_key),
@@ -1031,17 +1579,16 @@ class CryptoLabApp:
             self.button(row, txt, cmd, "neutral", small=True).grid(
                 row=0, column=i, sticky="ew", padx=(0 if i == 0 else 4, 0))
             row.grid_columnconfigure(i, weight=1, uniform="k")
+        self.enc_key_note = self.label(p, "", fg=SUBTEXT)
+        self.enc_key_note.pack(fill="x", pady=(6, 0))
+        self.auto_wrap(self.enc_key_note)
         self.enc_keypanels["Fernet"] = p
+        self._refresh_key_note()
 
         p = tk.Frame(c2, bg=MANTLE)
-        row = tk.Frame(p, bg=MANTLE)
-        row.pack(fill="x")
-        self.enc_pw_entry = self.entry(row, self.enc_pw, show="•")
-        self.enc_pw_entry.pack(side="left", fill="x", expand=True, ipady=5)
-        tk.Checkbutton(row, text="show", variable=self.enc_show_pw, command=self._toggle_pw,
-                       bg=MANTLE, fg=SUBTEXT, selectcolor=SURF0, activebackground=MANTLE,
-                       activeforeground=TEXT, highlightthickness=0, bd=0,
-                       font=self.f_small).pack(side="left", padx=(8, 0))
+        _box, self.enc_pw_entry = self.field(p, "Password", self.enc_pw, show="•")
+        _box.pack(fill="x")
+        self.enc_pw_entry.bind("<Return>", lambda e: self.encrypt_now())
         hint = self.label(p, "Share the password privately. A random salt is stored "
                              "inside the output, so the same message never looks the same.")
         hint.pack(fill="x", pady=(6, 0))
@@ -1049,22 +1596,20 @@ class CryptoLabApp:
         self.enc_keypanels["Password"] = p
 
         p = tk.Frame(c2, bg=MANTLE)
-        row = tk.Frame(p, bg=MANTLE)
-        row.pack(fill="x")
-        self.label(row, "Shift", fg=SUBTEXT).pack(side="left")
-        self.enc_shift_lbl = self.label(row, "+7", fg=GREEN, font=self.f_big)
-        self.enc_shift_lbl.pack(side="right")
-        self.slider(p, self.enc_shift, lambda v: self._on_enc_shift()).pack(fill="x", pady=(2, 0))
+        box, self._enc_shift_refresh = self.shift_control(
+            p, self.enc_shift, lambda: self._later("enc", 40, self.encrypt_now))
+        box.pack(fill="x")
         self.enc_keypanels["Caesar"] = p
 
         p = tk.Frame(c2, bg=MANTLE)
-        self.label(p, "Keyword (letters only)", fg=SUBTEXT).pack(fill="x")
-        self.entry(p, self.enc_keyword).pack(fill="x", ipady=5, pady=(3, 0))
+        box, self.enc_kw_entry = self.field(p, "Keyword (letters only)", self.enc_keyword)
+        box.pack(fill="x")
         self.enc_keypanels["Vigenère"] = p
 
         p = tk.Frame(c2, bg=MANTLE)
         self.enc_nokey = self.label(p, "", fg=SUBTEXT)
         self.enc_nokey.pack(fill="x")
+        self.auto_wrap(self.enc_nokey)
         self.enc_keypanels["none"] = p
 
         # 3. message
@@ -1079,7 +1624,7 @@ class CryptoLabApp:
                     "danger", small=True).pack(side="left", padx=(6, 0))
         self.enc_in = self.text_box(c3, height=4)
         self.enc_in.pack(fill="x")
-        self.watch_text(self.enc_in, lambda: self._later("enc", 120, self.encrypt_now))
+        self.watch_text(self.enc_in, lambda: self._later("enc", 150, self.encrypt_now))
 
         # 4. output
         c4, head4 = self.card(body, "4. Encrypted output (live)", GREEN)
@@ -1105,21 +1650,37 @@ class CryptoLabApp:
                     lambda: self.copy_ai_prompt(False), "warn").grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=3)
 
+    def _cipher_status(self):
+        info = CIPHER_INFO[self.enc_mode.get()]
+        self.set_status("{}: {}.".format(info["full"], info["verdict"]), "info")
+
+    def _refresh_key_note(self):
+        n = len(self.ring.keys)
+        if self.ring.saved:
+            text = ("Saved in {} - it stays the same next time. Decrypt also tries your "
+                    "{} saved key{}.".format(self.ring.path, n, "" if n == 1 else "s"))
+            self.enc_key_note.config(text=text, fg=SUBTEXT)
+        else:
+            self.enc_key_note.config(text="Not saved (no writable folder) - copy the key "
+                                          "somewhere safe before closing.", fg=PEACH)
+
     def on_enc_mode(self):
         mode = self.enc_mode.get()
         self.enc_restyle()
-        info = CIPHER_INFO[mode]
+        focused = self._focused()
         for p in self.enc_keypanels.values():
+            if focused is not None and str(focused).startswith(str(p) + "."):
+                self.root.focus_set()        # don't leave focus in a hidden box
             p.pack_forget()
         panel = mode if mode in self.enc_keypanels else "none"
         if panel == "none":
             self.enc_nokey.config(text="No key needed for {} - anyone who knows the method "
                                        "can read it. That's the lesson.".format(mode))
         self.enc_keypanels[panel].pack(fill="x")
-        self.enc_how.config(text=info["how"])
+        self.enc_how.config(text=CIPHER_INFO[mode]["how"])
         self._update_meter()
-        self.set_status("{}: {}.".format(info["full"], info["verdict"]), "info")
-        self._status_from_cipher = False
+        self._cipher_status()
+        self._enc_problem = False
         self.encrypt_now()
 
     def _update_meter(self):
@@ -1139,48 +1700,68 @@ class CryptoLabApp:
         fill_w = max(6, int(w * self._meter_value / 100))
         m.create_rectangle(0, 0, fill_w, 8, fill=meter_color(self._meter_value), width=0)
 
-    def _toggle_pw(self):
-        self.enc_pw_entry.config(show="" if self.enc_show_pw.get() else "•")
-
     def _on_password_typed(self):
-        self._update_meter()
-        self._later("enc", 450, self.encrypt_now)   # wait for a pause: key stretching is slow
-
-    def _on_enc_shift(self):
-        self.enc_shift_lbl.config(text="+{}".format(self.enc_shift.get()))
-        self._later("enc", 30, self.encrypt_now)
+        if "enc" in self._built:
+            self._update_meter()
+        self._later("enc", 700, self.encrypt_now)   # wait for a pause before the slow step
 
     def encrypt_now(self):
+        if "enc" not in self._built:
+            return
         raw = self.get_text(self.enc_in)
         mode = self.enc_mode.get()
+        pw = self.enc_pw.get()
+        if mode == "Password" and pw and pw != self._salt_pw:
+            self._salt, self._salt_pw = os.urandom(16), pw      # new password -> new salt
+        memo = (mode, raw, self.ring.current,
+                (pw, self._salt) if mode == "Password" else None,
+                self.enc_shift.get() if mode == "Caesar" else None,
+                self.enc_keyword.get() if mode == "Vigenère" else None)
+        if memo == self._enc_memo:
+            return                       # nothing changed: skip the work
+        self._enc_memo = memo
         self.enc_count.config(text="{} chars".format(len(raw)))
+        self._enc_waiting = False
         out = ""
+        slow = (mode == "Password" and pw and HAVE_CRYPTO and not key_is_cached(pw, self._salt)
+                and (pw, self._salt) != self.worker.failed)
+        if slow:
+            self.worker.request(pw, self._salt)   # starts now, even before a message
         if raw.strip():
             try:
-                pw = self.enc_pw.get()
-                if mode == "Password" and pw:
-                    if pw != self._salt_pw:              # new password -> new salt
-                        self._salt, self._salt_pw = os.urandom(16), pw
-                    if not key_is_cached(pw, self._salt):
-                        self.set_status("Stretching password into a key "
-                                        "(600,000 PBKDF2 rounds)...", "info")
-                        self.root.update_idletasks()
-                out = encrypt_text(mode, raw, key=self.fernet_key, password=pw,
+                if slow:
+                    self._enc_waiting = True
+                    self._enc_memo = None
+                    self.set_text(self.enc_out, "… making a key from your password "
+                                                "(600,000 rounds) …")
+                    self.enc_out_count.config(text="")
+                    self.set_status("Making a key from your password in the background - "
+                                    "the app stays usable.", "info")
+                    self._enc_problem = True
+                    return
+                out = encrypt_text(mode, raw, key=self.ring.current, password=pw,
                                    salt=self._salt, shift=self.enc_shift.get(),
                                    keyword=self.enc_keyword.get())
-                if self._status_from_cipher or mode == "Password":
-                    self.set_status("{}: {}.".format(CIPHER_INFO[mode]["full"],
-                                                     CIPHER_INFO[mode]["verdict"]), "info")
-                    self._status_from_cipher = False
+                if self._enc_problem:
+                    self._cipher_status()
+                    self._enc_problem = False
             except CipherError as e:
-                self.set_status(str(e), "warn")
-                self._status_from_cipher = True
+                self.set_status(str(e), "warn" if isinstance(e, NeedInput) else "error")
+                self._enc_problem = True
         self.set_text(self.enc_out, out)
         self.enc_out_count.config(text="{} chars".format(len(out)) if out else "")
 
+    def _on_key_ready(self):
+        if self._enc_waiting:
+            self._enc_memo = None
+            self.encrypt_now()
+        if self._dec_waiting:
+            self._dec_memo = None
+            self.decrypt_now()
+
     def key_description(self, mode):
         if mode == "Fernet":
-            return "Fernet key: " + self.fernet_key
+            return "Fernet key: " + self.ring.current
         if mode == "Password":
             return ("Password: {}\n(key = PBKDF2-HMAC-SHA256, {:,} iterations, salt = the "
                     "base64url text between 'pw1.' and the next '.', then Fernet)"
@@ -1195,13 +1776,22 @@ class CryptoLabApp:
                 "Base64": "Rule: standard Base64 of UTF-8 text",
                 "Hex": "Rule: hexadecimal bytes of UTF-8 text"}[mode]
 
+    def _ready_output(self):
+        if self._enc_waiting:
+            self.set_status("Still making the key from your password - one moment.", "warn")
+            return ""
+        return self.get_text(self.enc_out).strip()
+
     def copy_cipher(self):
-        self.copy(self.get_text(self.enc_out), "✓ Ciphertext copied.")
+        ct = self._ready_output()
+        if ct or not self._enc_waiting:
+            self.copy(ct, "✓ Ciphertext copied.")
 
     def copy_ai_prompt(self, with_key):
-        ct = self.get_text(self.enc_out).strip()
+        ct = self._ready_output()
         if not ct:
-            self.set_status("Type a secret message first.", "warn")
+            if not self._enc_waiting:
+                self.set_status("Type a secret message first.", "warn")
             return
         mode = self.enc_mode.get()
         prompt = ai_prompt(mode, ct, self.key_description(mode), with_key)
@@ -1209,45 +1799,54 @@ class CryptoLabApp:
                   else "⚡ Blind challenge copied - paste it into any AI chat.")
 
     def copy_key(self):
-        self.copy(self.fernet_key, "✓ Fernet key copied. Keep it secret!")
+        self.copy(self.ring.current, "✓ Fernet key copied. Keep it secret!")
 
-    def _set_fernet_key(self, key):
-        old = self.fernet_key
-        self.fernet_key = key
-        self.enc_key_entry.config(state="normal")
-        self.enc_key_entry.delete(0, "end")
-        self.enc_key_entry.insert(0, key)
-        self.enc_key_entry.config(state="readonly")
+    def _use_key(self, key):
+        old = self.ring.current
+        self.ring.use(key)
+        self.enc_key_lbl.config(text=key)
+        self._refresh_key_note()
         if self.dec_key.get().strip() in ("", old):   # don't overwrite a friend's key
             self.dec_key.set(key)
         self.encrypt_now()
 
     def new_key(self):
-        self._set_fernet_key(new_fernet_key())
-        self.set_status("↻ New key made. Old messages need the OLD key to open.", "ok")
+        now = time.monotonic()
+        if now - self._new_key_tap > 4:
+            self._new_key_tap = now
+            self.set_status("Tap ↻ New key again to confirm. Friends will need the new "
+                            "key for new messages (your old key stays saved).", "warn")
+            return
+        self._new_key_tap = 0.0
+        self._use_key(new_fernet_key())
+        self.set_status("↻ New key made. Your old key is still saved, so old "
+                        "messages still open in Decrypt.", "ok")
 
     def paste_key(self):
-        try:
-            key = self.root.clipboard_get().strip()
-            _fernet(key)                               # validates
-        except tk.TclError:
-            self.set_status("Clipboard is empty.", "warn")
+        clip = self.clipboard()
+        if clip is None:
             return
+        try:
+            key = normalize_fernet_key(clip)
         except CipherError as e:
             self.set_status("Clipboard: " + str(e), "error")
             return
-        self._set_fernet_key(key)
-        self.set_status("✓ Using the pasted key - messages can now go to its owner.", "ok")
+        self._use_key(key)
+        self.set_status("✓ Now encrypting with the pasted key (your previous key is "
+                        "kept for decrypting).", "ok")
 
     def send_to_decrypt(self):
-        ct = self.get_text(self.enc_out).strip()
+        ct = self._ready_output()
         if not ct:
-            self.set_status("Type a secret message first.", "warn")
+            if not self._enc_waiting:
+                self.set_status("Type a secret message first.", "warn")
             return
-        self.dec_key.set(self.fernet_key)
+        self._ensure_page("dec")
+        self.dec_key.set(self.ring.current)
         self.dec_pw.set(self.enc_pw.get())
         self.dec_keyword.set(self.enc_keyword.get() if self.enc_mode.get() == "Vigenère" else "")
         self.dec_shift.set(self.enc_shift.get())
+        self._dec_shift_refresh()
         self.dec_mode.set("Auto")
         self.on_dec_mode(run=False)
         self.set_text(self.dec_in, ct)
@@ -1256,7 +1855,7 @@ class CryptoLabApp:
 
     # ------------------------------------------------------------ DECRYPT tab
     def _build_decrypt(self, body):
-        c1, head1 = self.card(body, "1. Ciphertext", BLUE)
+        c1, _ = self.card(body, "1. Encrypted message", BLUE)
         tools = tk.Frame(c1, bg=MANTLE)
         tools.pack(fill="x", pady=(0, 6))
         self.button(tools, "» Paste", lambda: self.paste_into(self.dec_in),
@@ -1267,40 +1866,38 @@ class CryptoLabApp:
                     "danger", small=True).pack(side="left", padx=(6, 0))
         self.dec_in = self.text_box(c1, height=4, mono=True, wrap="char")
         self.dec_in.pack(fill="x")
-        self.watch_text(self.dec_in, lambda: self._later("dec", 250, self.decrypt_now))
+        self.watch_text(self.dec_in, lambda: self._later("dec", 300, self.decrypt_now))
 
         c2, _ = self.card(body, "2. Method & keys", YELLOW)
         grid, self.dec_chips, self.dec_restyle = self.chips(
             c2, ["Auto"] + MODES, self.dec_mode, self.on_dec_mode, cols=3)
         grid.pack(fill="x")
-        self.dec_rows = {}
         holder = tk.Frame(c2, bg=MANTLE)
         holder.pack(fill="x", pady=(8, 0))
-        for key, title, var, kwargs in (
-                ("key", "Fernet key", self.dec_key, dict(mono=True)),
-                ("pw", "Password", self.dec_pw, dict(show="•")),
-                ("kw", "Vigenère keyword", self.dec_keyword, {})):
-            r = tk.Frame(holder, bg=MANTLE)
-            self.label(r, title, fg=SUBTEXT).pack(fill="x")
-            e = self.entry(r, var, **kwargs)
-            if key == "key":
-                e.config(font=self.f_mono_small)
-            e.pack(fill="x", ipady=4, pady=(2, 6))
-            self.dec_rows[key] = r
-        r = tk.Frame(holder, bg=MANTLE)
-        top = tk.Frame(r, bg=MANTLE)
-        top.pack(fill="x")
-        self.label(top, "Shift to undo", fg=SUBTEXT).pack(side="left")
-        self.dec_shift_lbl = self.label(top, "-7", fg=GREEN, font=self.f_big)
-        self.dec_shift_lbl.pack(side="right")
-        self.slider(r, self.dec_shift, lambda v: self._on_dec_shift()).pack(fill="x")
-        self.dec_rows["shift"] = r
+        self.dec_rows = {}
+        box, e = self.field(holder, "Fernet key", self.dec_key, mono=True,
+                            extra=(("» Paste", self.paste_dec_key),
+                                   ("↺ My key", self.use_my_key)))
+        e.config(font=self.f_mono_small)
+        self.dec_key_hint = self.label(box, "", fg=SUBTEXT)
+        self.dec_key_hint.pack(fill="x", pady=(3, 0))
+        self.auto_wrap(self.dec_key_hint)
+        self.dec_rows["key"] = box
+        box, _e = self.field(holder, "Password", self.dec_pw, show="•",
+                             extra=(("» Paste", lambda: self.paste_var(self.dec_pw, False)),))
+        self.dec_rows["pw"] = box
+        box, _e = self.field(holder, "Vigenère keyword", self.dec_keyword,
+                             extra=(("» Paste", lambda: self.paste_var(self.dec_keyword)),))
+        self.dec_rows["kw"] = box
+        box, self._dec_shift_refresh = self.shift_control(
+            holder, self.dec_shift, lambda: self._later("dec", 60, self.decrypt_now), undo=True)
+        self.dec_rows["shift"] = box
         self.dec_hint = self.label(holder, "", fg=SUBTEXT)
         self.auto_wrap(self.dec_hint)
 
         c3, _ = self.card(body, "3. Result", GREEN)
-        self.dec_method_lbl = self.label(c3, "Waiting for ciphertext...", fg=SUBTEXT,
-                                         font=self.f_h2)
+        self.dec_method_lbl = self.label(c3, "Waiting for an encrypted message...",
+                                         fg=SUBTEXT, font=self.f_h2)
         self.dec_method_lbl.pack(fill="x")
         self.auto_wrap(self.dec_method_lbl)
         self.dec_conf = tk.Canvas(c3, height=6, bg=SURF0, highlightthickness=0, bd=0)
@@ -1320,42 +1917,138 @@ class CryptoLabApp:
         self.dec_list.pack(fill="x")
         how = self.label(c4, "How it guesses: every letter has an English probability "
                              "(e=12.7%, z=0.07%...). Each candidate's average "
-                             "log-probability, plus a bonus for common words, is its score. "
-                             "That's a unigram language model - the simplest NLP model.")
+                             "log-probability, plus a bonus for common words, is its "
+                             "score. That's a unigram language model - the simplest NLP model.")
         how.pack(fill="x", pady=(6, 0))
         self.auto_wrap(how)
 
     def on_dec_mode(self, run=True):
+        if "dec" not in self._built:
+            return
         mode = self.dec_mode.get()
         self.dec_restyle()
         show = {"Auto": ["key", "pw", "kw"], "Fernet": ["key"], "Password": ["pw"],
                 "Caesar": ["shift"], "Vigenère": ["kw"]}.get(mode, [])
-        for r in self.dec_rows.values():
+        focused = self._focused()
+        for k, r in self.dec_rows.items():
+            if k not in show and focused is not None and str(focused).startswith(str(r) + "."):
+                self.root.focus_set()
             r.pack_forget()
         self.dec_hint.pack_forget()
         for k in ("key", "pw", "kw", "shift"):
             if k in show:
-                self.dec_rows[k].pack(fill="x")
+                self.dec_rows[k].pack(fill="x", pady=(0, 8))
         if mode == "Auto":
             self.dec_hint.config(text="Auto tries every method and ranks the results. "
-                                      "Keys are optional - fill one in only if you have it.")
+                                      "Your saved keys are tried automatically; fill a box "
+                                      "only if you have that key.")
             self.dec_hint.pack(fill="x")
         elif not show:
             self.dec_hint.config(text="No key needed for {}.".format(mode))
             self.dec_hint.pack(fill="x")
-        self._on_dec_shift(run=False)
+        self._dec_shift_refresh()
         if run:
             self.decrypt_now()
 
-    def _on_dec_shift(self, run=True):
-        self.dec_shift_lbl.config(text="-{}".format(self.dec_shift.get()))
-        if run:
-            self._later("dec", 30, self.decrypt_now)
+    def paste_dec_key(self):
+        clip = self.clipboard()
+        if clip is None:
+            return
+        try:
+            key = normalize_fernet_key(clip)
+        except CipherError as e:
+            self.dec_key.set(clip.strip())
+            self.set_status("Clipboard: " + str(e), "warn" if isinstance(e, NeedInput) else "error")
+            return
+        self.dec_key.set(key)
+        cleaned = key != clip.strip()
+        self.set_status("✓ Key pasted" + (" and cleaned up (extra text, spaces or the "
+                                               "missing '=' fixed)." if cleaned else "."), "ok")
+
+    def use_my_key(self):
+        self.dec_key.set(self.ring.current)
+        self.set_status("Using your current key.", "info")
+
+    def _on_dec_key_changed(self):
+        self._update_key_hint()
+        self._later("dec", 400, self.decrypt_now)
+
+    def _update_key_hint(self):
+        if "dec" not in self._built:
+            return
+        raw = self.dec_key.get()
+        if not raw.strip():
+            self.dec_key_hint.config(text="Empty - your saved keys will be tried.", fg=SUBTEXT)
+            return
+        try:
+            key = normalize_fernet_key(raw)
+        except NeedInput as e:
+            self.dec_key_hint.config(text=str(e), fg=PEACH)
+            return
+        except CipherError as e:
+            self.dec_key_hint.config(text=str(e), fg=RED)
+            return
+        whose = (" (your current key)" if key == self.ring.current else
+                 " (one of your saved keys)" if key in self.ring.keys else "")
+        fixed = "" if key == raw.strip() else " - cleaned up automatically"
+        self.dec_key_hint.config(text="✓ Valid key" + whose + fixed, fg=GREEN)
+
+    def _box_key(self):
+        try:
+            return normalize_fernet_key(self.dec_key.get())
+        except CipherError:
+            return None
+
+    def _decrypt_keys(self, text):
+        """Keys to try, best first: key box, a key inside the pasted text
+        (e.g. a whole AI prompt), then every saved key."""
+        keys = []
+        box = self._box_key()
+        if box:
+            keys.append(box)
+        try:
+            keys.append(normalize_fernet_key(text))
+        except CipherError:
+            pass
+        keys += self.ring.keys
+        return list(dict.fromkeys(keys))   # drop repeats, keep the order
+
+    def _fix_swapped_boxes(self, t, key_raw):
+        """A key pasted in the message box (and maybe the message in the key box)."""
+        compact = "".join(t.split())
+        if len(compact) > 50:
+            return False
+        try:
+            key = normalize_fernet_key(compact)
+        except CipherError:
+            return False
+        if not _looks_random(key):
+            return False
+        try:
+            b64_decode(compact)
+            return False                 # readable Base64 text, not a key
+        except CipherError:
+            pass
+        try:
+            msg_in_key_box = bool(find_password_token(key_raw) or find_fernet_token(key_raw))
+        except CipherError:
+            msg_in_key_box = True
+        self.dec_key.set(key)
+        if msg_in_key_box:
+            self.set_text(self.dec_in, key_raw.strip())
+            self.set_status("The key and the message were in each other's boxes - "
+                            "I swapped them.", "ok")
+        else:
+            self.set_text(self.dec_in, "")
+            self.set_status("That was a key, so I moved it to the Fernet key box. Now "
+                            "paste the encrypted message.", "ok")
+        return True
 
     def _dec_from_encrypt(self):
-        ct = self.get_text(self.enc_out).strip()
+        ct = self._ready_output()
         if not ct:
-            self.set_status("The Encrypt tab has no output yet.", "warn")
+            if not self._enc_waiting:
+                self.set_status("The Encrypt tab has no output yet.", "warn")
             return
         self.set_text(self.dec_in, ct)
 
@@ -1374,6 +2067,10 @@ class CryptoLabApp:
         self.set_text(self.dec_out, text)
         self.set_text(self.dec_list, others)
 
+    def _show_problem(self, msg, error=True):
+        self._show_result(("✕ " if error else "") + msg, RED if error else PEACH, "", 0, "")
+        self.set_status(msg, "error" if error else "warn")
+
     @staticmethod
     def _format_guesses(cands, limit=10, mark=None):
         lines = []
@@ -1383,57 +2080,109 @@ class CryptoLabApp:
                                                     _preview(c.text, 48)))
         return "\n".join(lines)
 
+    def _fernet_opened(self, plain, used):
+        box = self._box_key()
+        note = ""
+        if used != box:
+            note = (" with your key" if used == self.ring.current else
+                    " with one of your saved keys" if used in self.ring.keys else
+                    " with the key found in the pasted text")
+        if used not in self.ring.keys:
+            self.ring.remember(used)
+            note += " (key saved for next time)"
+        self._show_result("✓ Fernet message - opened and verified", GREEN, plain, 100, "")
+        self.set_status("✓ Decrypted" + note + ".", "ok")
+
     def decrypt_now(self):
-        token = self.get_text(self.dec_in).strip()
-        mode = self.dec_mode.get()
-        if not token:
-            self._show_result("Waiting for ciphertext...", SUBTEXT, "", 0, "")
+        if "dec" not in self._built:
             return
-        key, pw, kw = self.dec_key.get(), self.dec_pw.get(), self.dec_keyword.get()
+        t = self.get_text(self.dec_in).strip()
+        mode = self.dec_mode.get()
+        key_raw, pw, kw = self.dec_key.get(), self.dec_pw.get(), self.dec_keyword.get()
+        shift = self.dec_shift.get()
+        memo = (t, mode, key_raw, pw, kw, shift, tuple(self.ring.keys))
+        if memo == self._dec_memo:
+            return                       # nothing changed: skip the work
+        self._dec_memo = memo
+        self._dec_waiting = False
+        if not t:
+            self._show_result("Waiting for an encrypted message...", SUBTEXT, "", 0, "")
+            return
+        if mode in ("Auto", "Fernet") and self._fix_swapped_boxes(t, key_raw):
+            return                       # the boxes changed; that triggers a new run
         try:
-            if mode in ("Auto", "Password") and is_password_token(token) and pw:
-                salt, _tok = parse_password_token(token)
-                if not key_is_cached(pw, salt):
-                    self.set_status("Stretching password into a key...", "info")
-                    self.root.update_idletasks()
+            if mode in ("Auto", "Password") and pw:
+                found = find_password_token(t) if HAVE_CRYPTO else None
+                if (found and not key_is_cached(pw, found[0])
+                        and (pw, found[0]) != self.worker.failed):
+                    self._dec_waiting = True
+                    self._dec_memo = None
+                    self.worker.request(pw, found[0])
+                    self._show_result("… Making a key from the password "
+                                      "(600,000 rounds)", BLUE, "", 0, "")
+                    self.set_status("Unlocking in the background - the app stays usable.",
+                                    "info")
+                    return
             if mode == "Auto":
-                cands = auto_decrypt(token, key=key, password=pw, keyword=kw)
-                best = cands[0]
-                if best.certain:
-                    title = "✓ {} - authenticated, 100% correct".format(best.method)
-                elif best.percent < CONFIDENT_PCT:
-                    title = ("Low confidence: no simple cipher fits. Maybe Vigenère without "
-                             "its keyword, or a cipher this app doesn't know.")
-                elif is_ambiguous(cands):
-                    title = ("Ambiguous: short text, several readings look like English. "
-                             "Best: {} - check the list below.".format(best.label()))
-                elif best.method == "Plain text":
-                    title = "This already looks like normal text (no cipher found)"
-                else:
-                    word = "High" if best.percent >= HIGH_PCT else "Medium"
-                    title = "Best guess: {}  ·  {} confidence".format(best.label(), word)
-                good = best.percent >= CONFIDENT_PCT
-                self._show_result(title, GREEN if good else PEACH, best.text,
-                                  best.percent, self._format_guesses(cands[1:]) or
-                                  "(no other candidates)")
-                self.set_status("Tried {} decodings; best: {}.".format(len(cands), best.label()),
-                                "ok" if good else "warn")
+                self._decrypt_auto(t, pw, kw)
+            elif mode == "Fernet":
+                plain, used = fernet_open(t, self._decrypt_keys(t))
+                self._fernet_opened(plain, used)
             else:
-                plain = decrypt_text(mode, token, key=key, password=pw,
-                                     shift=self.dec_shift.get(), keyword=kw)
+                plain = decrypt_text(mode, t, password=pw, shift=shift, keyword=kw)
                 others = ""
                 if mode == "Caesar":
-                    others = self._format_guesses(caesar_ranking(token), 25,
-                                                  mark="shift {}".format(self.dec_shift.get()))
-                cert = mode in ("Fernet", "Password")
+                    others = self._format_guesses(caesar_ranking(t), 25,
+                                                  mark="shift {}".format(shift))
+                cert = mode == "Password"
                 pct = 100 if cert else english_percent(english_score(plain))
                 title = "✓ Decrypted with {}".format(mode) + (
-                    " - authenticated" if cert else "  ·  English score {}%".format(pct))
+                    " - verified" if cert else "  ·  English score {}%".format(pct))
                 self._show_result(title, GREEN, plain, pct, others)
                 self.set_status("✓ Decrypted with {}.".format(mode), "ok")
+        except WrongKey as e:
+            raw = key_raw.strip()
+            problem = None
+            if raw:
+                try:
+                    normalize_fernet_key(raw)
+                except CipherError as ke:
+                    problem = str(ke)
+            self._show_problem("Key box: " + problem if problem else str(e), error=True)
+        except NeedInput as e:
+            self._show_problem(str(e), error=False)
         except CipherError as e:
-            self._show_result("✕ " + str(e), RED, "", 0, "")
-            self.set_status(str(e), "error")
+            self._show_problem(str(e), error=True)
+
+    def _decrypt_auto(self, t, pw, kw):
+        if find_password_token(t):
+            plain = password_decrypt(t, pw)
+            self._show_result("✓ Password message - opened and verified", GREEN,
+                              plain, 100, "")
+            self.set_status("✓ Decrypted with the password.", "ok")
+            return
+        if find_fernet_token(t):
+            plain, used = fernet_open(t, self._decrypt_keys(t))
+            self._fernet_opened(plain, used)
+            return
+        cands = auto_decrypt(t, keyword=kw)
+        best = cands[0]
+        if best.percent < CONFIDENT_PCT:
+            title = ("Low confidence: no simple cipher fits. Maybe Vigenère without its "
+                     "keyword, or a cipher this app doesn't know.")
+        elif is_ambiguous(cands):
+            title = ("Ambiguous: short text, several readings look like English. "
+                     "Best: {} - check the list below.".format(best.label()))
+        elif best.method == "Plain text":
+            title = "This already looks like normal text (no cipher found)"
+        else:
+            word = "High" if best.percent >= HIGH_PCT else "Medium"
+            title = "Best guess: {}  ·  {} confidence".format(best.label(), word)
+        good = best.percent >= CONFIDENT_PCT
+        self._show_result(title, GREEN if good else PEACH, best.text, best.percent,
+                          self._format_guesses(cands[1:]) or "(no other candidates)")
+        self.set_status("Tried {} decodings; best: {}.".format(len(cands), best.label()),
+                        "ok" if good else "warn")
 
     # ------------------------------------------------------------ ANALYZE tab
     def _build_analyze(self, body):
@@ -1443,14 +2192,14 @@ class CryptoLabApp:
         self.button(tools, "» Paste", lambda: self.paste_into(self.ana_in),
                     "ghost", small=True).pack(side="left")
         self.button(tools, "← Encrypt output", lambda: self.set_text(
-            self.ana_in, self.get_text(self.enc_out)), "ghost", small=True).pack(
-            side="left", padx=(6, 0))
+            self.ana_in, self.get_text(self.enc_out) if not self._enc_waiting else ""),
+            "ghost", small=True).pack(side="left", padx=(6, 0))
         self.button(tools, "← Decrypt input", lambda: self.set_text(
-            self.ana_in, self.get_text(self.dec_in)), "ghost", small=True).pack(
-            side="left", padx=(6, 0))
+            self.ana_in, self.get_text(self.dec_in) if "dec" in self._built else ""),
+            "ghost", small=True).pack(side="left", padx=(6, 0))
         self.ana_in = self.text_box(c1, height=4)
         self.ana_in.pack(fill="x")
-        self.watch_text(self.ana_in, lambda: self._later("ana", 250, self.analyze_now))
+        self.watch_text(self.ana_in, lambda: self._later("ana", 300, self.analyze_now))
 
         c2, _ = self.card(body, "Fingerprint", MAUVE)
         tiles = tk.Frame(c2, bg=MANTLE)
@@ -1462,8 +2211,10 @@ class CryptoLabApp:
         for i, (key, cap) in enumerate(specs):
             t = tk.Frame(tiles, bg=SURF0, padx=8, pady=6)
             t.grid(row=i // 3, column=i % 3, sticky="nsew", padx=2, pady=2)
-            tk.Label(t, text=cap, bg=SURF0, fg=SUBTEXT, font=self.f_small,
-                     anchor="w").pack(fill="x")
+            cap_lbl = tk.Label(t, text=cap, bg=SURF0, fg=SUBTEXT, font=self.f_small,
+                               anchor="w", justify="left")
+            cap_lbl.pack(fill="x")
+            self.auto_wrap(cap_lbl)          # narrow phones: wrap instead of cutting off
             v = tk.Label(t, text="-", bg=SURF0, fg=TEXT, font=self.f_big, anchor="w")
             v.pack(fill="x")
             self.ana_tiles[key] = v
@@ -1499,7 +2250,13 @@ class CryptoLabApp:
         self.auto_wrap(tip)
 
     def analyze_now(self):
-        stats = analyze_text(self.get_text(self.ana_in))
+        if "ana" not in self._built:
+            return
+        text = self.get_text(self.ana_in)
+        if text == self._ana_memo:
+            return
+        self._ana_memo = text
+        stats = analyze_text(text)
         t = self.ana_tiles
         t["chars"].config(text=str(stats["chars"]))
         t["letters"].config(text=str(stats["letters"]))
@@ -1546,6 +2303,8 @@ class CryptoLabApp:
 def main():
     root = tk.Tk()
     CryptoLabApp(root)
+    if HAVE_CRYPTO:      # load it while you read the screen, not on your first key press
+        root.after(400, lambda: threading.Thread(target=warm_up_crypto, daemon=True).start())
     root.mainloop()
 
 
