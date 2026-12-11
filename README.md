@@ -16,6 +16,7 @@ My journey learning **Python, AI and Machine Learning**: practice programs, smal
 
 | Folder | What it is |
 |---|---|
+| [Crypto_AI_Lab](Projects_by_AI/Crypto_AI_Lab) | Crypto & AI Lab (`Encryption.py`): a tkinter app that encrypts with 8 ciphers, auto-cracks them with a small English language model, and charts letter frequencies (runs in Pydroid) |
 | [Eye_animation](Projects_by_AI/Eye_animation) | Eye animations with a menu (`Eye_animation.py`): eye with heart, eye blinking, and eye-to-space ASCII art |
 | [wizard-chess-3d](Projects_by_AI/wizard-chess-3d) | Wizard Chess 3D: a 3D chess game in the browser with a computer opponent (made in Google AI Studio) |
 | [shop-bot-old](Projects_by_AI/shop-bot-old) | An older version of the shop bot, kept for reference |
@@ -34,6 +35,13 @@ Eye animations (they need numpy and Pillow):
 ```bash
 pip install numpy pillow
 python Projects_by_AI/Eye_animation/Eye_animation.py
+```
+
+Crypto & AI Lab (needs `cryptography` for the AES modes):
+
+```bash
+pip install cryptography
+python Projects_by_AI/Crypto_AI_Lab/Encryption.py
 ```
 
 Shop website: follow [shop-bot/README.md](shop-bot/README.md).
