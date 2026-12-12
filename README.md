@@ -10,6 +10,7 @@ My journey learning **Python, AI and Machine Learning**: practice programs, smal
 | [p68_practice.py](p68_practice.py) | OOP practice: a `Bot` class (lap times, total, best lap) and a bank account class (deposit, withdraw, history) |
 | [todo.py](todo.py) | OOP practice: a `TodoList` class (add, mark done, show) |
 | [shop-bot](shop-bot) | **Sweet Crumbs**, an AI shop website: customers order with a cart or by chatting with a Gemini AI assistant, and the owner manages orders on a password-protected page |
+| [siftcv](siftcv) | **SiftCV**, a private resume and job match checker that runs in the browser, with paid plans for job seekers, recruiters and colleges (see its [business plan](siftcv/BUSINESS_PLAN.md)) |
 | [Projects_by_AI](Projects_by_AI) | Projects made with AI tools (see below) |
 
 ### Projects_by_AI
@@ -37,5 +38,7 @@ python Projects_by_AI/Eye_animation/Eye_animation.py
 ```
 
 Shop website: follow [shop-bot/README.md](shop-bot/README.md).
+
+SiftCV: follow [siftcv/README.md](siftcv/README.md).
 
 Wizard Chess 3D: follow [its README](Projects_by_AI/wizard-chess-3d/README.md) (it needs Node.js).

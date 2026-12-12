@@ -1,0 +1,46 @@
+RAHUL KUMAR
+Email: rahul.sample@example.com | Mobile: +91 55555 07777
+
+CAREER OBJECTIVE
+To obtain a challenging position in a reputed organization where I can utilize my skills and knowledge for the growth of the organization.
+
+EDUCATIONAL QUALIFICATION
+B.Tech (CSE) - Sample Engineering College, 2021-2025 - 7.2 CGPA
+12th (CBSE) - 2021 - 82%
+10th (CBSE) - 2019 - 88%
+
+TECHNICAL SKILLS
+Languages: C, C++, Java, Python
+Web: HTML, CSS, JavaScript
+Database: MySQL
+Tools: Git, VS Code
+
+PROJECTS
+Library Management System
+- Made a library management system using Java and MySQL.
+- Worked on the login module and book issue module.
+
+Weather App
+- Developed a weather app using HTML, CSS and JavaScript with a public API.
+
+INTERNSHIP
+Web Development Intern | Sample Softech | 1 month (June 2024)
+- Learned HTML, CSS and JavaScript and built pages for the company site.
+- Assisted in making web pages for 3 clients.
+
+STRENGTHS
+Hardworking, punctual, quick learner, team player, honest
+
+PERSONAL DETAILS
+Father's Name: Suresh Kumar
+Date of Birth: 01/01/2003
+Gender: Male
+Marital Status: Unmarried
+Nationality: Indian
+Languages Known: English, Hindi
+
+DECLARATION
+I hereby declare that all the information given above is true to the best of my knowledge.
+
+Place: Patna
+Date:

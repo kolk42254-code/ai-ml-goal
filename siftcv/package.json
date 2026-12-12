@@ -1,0 +1,13 @@
+{
+  "name": "siftcv",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private resume and job description match checker that runs in the browser.",
+  "scripts": {
+    "start": "python3 -m http.server 8000",
+    "test": "node --test tests/*.test.js",
+    "test:python": "python3 -m unittest discover -s tests -p \"test_*.py\"",
+    "test:ui": "node --test tests/ui/*.test.js"
+  },
+  "license": "UNLICENSED"
+}

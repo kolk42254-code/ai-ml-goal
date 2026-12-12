@@ -4,6 +4,9 @@
 .env
 .env.*
 !.env.example
+license_private_key*.txt
+siftcv-keys/
+licenses_issued.csv
 
 # Databases with private data (orders, phone numbers)
 *.db

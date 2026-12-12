@@ -1,0 +1,31 @@
+Rohan Mehta
+Pune | +91 55555 06789 | rohan.sample@example.com | linkedin.com/in/rohan-sample | github.com/rohan-sample
+
+Summary
+Backend developer with 3 years of experience building Java and Spring Boot microservices for payments.
+
+Skills
+Java, Spring Boot, Hibernate, MySQL, Redis, Kafka, Docker, Kubernetes, AWS, Git, JUnit, Mockito, REST APIs, Microservices, System Design, Data Structures, OOP, CI/CD (GitHub Actions)
+
+Experience
+Software Engineer | Ledgerly Payments (sample company) | Jul 2023 - Present
+- Built 6 REST APIs in Java 17 and Spring Boot for merchant payouts, handling 40,000 requests a day
+- Cut p95 latency of the settlement service from 900 ms to 220 ms by tuning MySQL indexes and adding Redis caching
+- Moved 3 batch jobs to Kafka event consumers, reducing payout delays by 35%
+- Raised unit test coverage from 45% to 80% with JUnit and Mockito
+- Shipped services with Docker and GitHub Actions CI/CD pipelines to AWS ECS
+
+Associate Software Engineer | Cobalt Retail Tech (sample company) | Aug 2022 - Jun 2023
+- Developed the Hibernate data layer for an inventory microservice used by 120 stores
+- Fixed 50+ production bugs and wrote runbooks that cut on-call pages by 30%
+
+Projects
+UPI Split Bill App | Spring Boot, PostgreSQL, Docker
+- Designed a bill-splitting service with Spring Boot and PostgreSQL, used by 300 classmates
+- Applied data structures and system design basics to keep balances consistent under 50 concurrent users
+
+Education
+B.Tech, Computer Science | Sample Institute of Technology, Pune | 2018 - 2022 | CGPA 8.4
+
+Certifications
+AWS Certified Developer - Associate

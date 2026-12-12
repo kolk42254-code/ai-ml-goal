@@ -1,0 +1,23 @@
+Java Backend Developer (2-4 years)
+Brightpath Fintech Pvt. Ltd. | Pune
+
+About us
+Brightpath builds payment software for small businesses across India.
+
+Responsibilities
+- Design and build REST APIs and microservices in Java 17 with Spring Boot
+- Write clean, tested code with JUnit and Mockito
+- Work with MySQL and Redis; tune slow queries
+- Publish and consume events with Kafka
+- Ship with Docker on AWS through CI/CD pipelines
+
+Requirements
+- 2-4 years of experience in backend development
+- Strong Java, Spring Boot and Hibernate
+- Good knowledge of data structures, OOP and system design
+- Experience with Git
+- B.E./B.Tech in Computer Science or related field
+
+Nice to have
+- Kubernetes
+- Experience in fintech or payments

@@ -1,0 +1,28 @@
+Priya Nair
+Bengaluru | +91 55555 04321 | priya.sample@example.com | linkedin.com/in/priya-sample | github.com/priya-sample
+
+Summary
+Data analyst with 1.5 years of experience turning order data into dashboards and A/B test results for online grocery teams.
+
+Skills
+SQL (PostgreSQL, MySQL), Python (Pandas, NumPy), Power BI, Tableau, Excel (Pivot Tables, VLOOKUP), Statistics, Hypothesis Testing, A/B Testing, Google Analytics, dbt, Data Cleaning, MIS Reporting
+Languages: English, Hindi, Malayalam
+
+Experience
+Data Analyst | Quickbasket (sample company) | Jul 2024 - Present
+- Wrote 40+ SQL queries in PostgreSQL to clean and join order, delivery and customer data for weekly MIS reports
+- Built 5 Power BI dashboards for sales, delivery time and customer retention, used daily by 30 managers
+- Ran 8 A/B tests on app features with the product team; one change lifted conversion by 4.2%
+- Automated weekly MIS reporting with Python (Pandas), saving 6 hours of manual work a week
+- Presented findings to business stakeholders every month; built Excel pivot tables and VLOOKUP checks for finance
+
+Data Analyst Intern | Freshcart (sample company) | Jan 2024 - Jun 2024
+- Cleaned 200,000 order records with Pandas (data cleaning of 12 tables) and fixed data quality issues
+- Used statistics and hypothesis testing (t-test) to check if a new delivery slot reduced late orders; it cut them by 9%
+
+Projects
+Order Funnel Analysis | SQL, Python, Tableau
+- Analysed 1 million app events to find where users drop off in the order funnels, and built a Tableau view of averages and distributions per step
+
+Education
+B.Sc Statistics | Sample University, Bengaluru | 2020 - 2023 | 8.6 CGPA

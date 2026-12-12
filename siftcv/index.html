@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SiftCV resume match</title>
+<meta name="claude:search" content="A private resume checker that compares a resume with a job description and scores the match out of 100. Paste or upload a resume and a job post to see missing skills, keyword gaps, resume quality checks and suggested bullet rewrites; recruiters can rank many resumes for one job. Dark blue header with white input panels and a large magenta score. Similar to an ATS resume scanner or job match checker.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Check how well your resume matches a job description. Free, private and instant: your resume never leaves your device.">
+<meta name="theme-color" content="#0b1f4b">
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#check" aria-label="SiftCV home">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#fff" fill-opacity=".12"/><rect x="12" y="11" width="40" height="7" rx="3.5" fill="#fff"/><rect x="18" y="23" width="28" height="7" rx="3.5" fill="#fff"/><rect x="24" y="35" width="16" height="7" rx="3.5" fill="#fff"/><circle cx="32" cy="49" r="4.5" fill="#e0115f"/></svg>
+      <span class="brand-name">SiftCV</span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="#check" data-view="check">Check<span class="nav-x"> a resume</span></a>
+      <a href="#rank" data-view="rank">Rank<span class="nav-x"> resumes</span></a>
+      <a href="#pricing" data-view="pricing">Pricing</a>
+    </nav>
+    <span class="badge" id="plan-badge">Free plan</span>
+  </div>
+</header>
+
+<main>
+  <section id="view-check" class="view" aria-labelledby="check-title">
+    <div class="band">
+      <div class="wrap">
+        <h1 id="check-title">Resume and job match</h1>
+        <p class="lede">Paste a resume and a job post to see your match score, the skills you are missing and the fixes that matter most. It all runs in this browser: your resume is never uploaded.</p>
+        <form id="check-form" class="io" novalidate>
+          <div class="panel">
+            <div class="ph"><label for="resume">Resume</label><span class="meta" id="resume-meta"></span></div>
+            <div class="drop" id="resume-drop">
+              <input type="file" id="resume-file" class="sr" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" tabindex="-1">
+              <button type="button" class="btn ghost small" id="resume-pick">Upload PDF, Word or text</button>
+              <span>or drop the file here</span>
+            </div>
+            <textarea id="resume" spellcheck="false" placeholder="Or paste the resume text here"></textarea>
+          </div>
+          <div class="panel">
+            <div class="ph"><label for="jd">Job description</label><span class="meta" id="jd-meta"></span></div>
+            <textarea id="jd" spellcheck="false" placeholder="Paste the full job post, including the requirements"></textarea>
+          </div>
+          <div class="go">
+            <button type="submit" class="btn primary" id="check-btn">Check match</button>
+            <button type="button" class="btn ghost" id="clear-btn">Clear both</button>
+            <button type="button" class="btn ghost" id="example-btn">Show the example</button>
+            <span class="note" id="usage" aria-live="polite"></span>
+          </div>
+          <p class="msg err" id="check-msg" role="alert" hidden></p>
+        </form>
+      </div>
+    </div>
+    <div class="wrap report" id="report" aria-live="polite"></div>
+  </section>
+
+  <section id="view-rank" class="view" aria-labelledby="rank-title" hidden>
+    <div class="band">
+      <div class="wrap">
+        <h1 id="rank-title">Rank resumes for one job</h1>
+        <p class="lede">For recruiters, placement cells and training institutes. Drop in a folder of resumes and get them ranked against the job, with each candidate's gaps and contact details. Files stay on this device.</p>
+        <form id="rank-form" class="io" novalidate>
+          <div class="panel">
+            <div class="ph"><label for="rank-jd">Job description</label><span class="meta" id="rank-jd-meta"></span></div>
+            <textarea id="rank-jd" spellcheck="false" placeholder="Paste the full job post"></textarea>
+          </div>
+          <div class="panel">
+            <div class="ph"><h2 id="rank-files-title">Resumes</h2><span class="meta" id="rank-limit"></span></div>
+            <div class="drop" id="rank-drop">
+              <input type="file" id="rank-file" class="sr" multiple accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" tabindex="-1">
+              <button type="button" class="btn ghost small" id="rank-pick">Choose files</button>
+              <span>PDF, Word .docx or .txt. You can also drop many files here.</span>
+            </div>
+            <div class="files" id="rank-list" aria-live="polite"></div>
+            <div class="progress" id="rank-progress" hidden><i></i></div>
+          </div>
+          <div class="go">
+            <button type="submit" class="btn primary" id="rank-btn">Rank resumes</button>
+            <button type="button" class="btn ghost" id="rank-clear">Clear files</button>
+            <span class="note" id="rank-note" aria-live="polite"></span>
+          </div>
+          <p class="msg err" id="rank-msg" role="alert" hidden></p>
+        </form>
+      </div>
+    </div>
+    <div class="wrap report" id="rank-out" aria-live="polite"></div>
+  </section>
+
+  <section id="view-pricing" class="view" aria-labelledby="pricing-title" hidden>
+    <div class="band">
+      <div class="wrap">
+        <h1 id="pricing-title">Plans</h1>
+        <p class="lede">Start free. Pay only if it helps you. Every plan keeps resumes on your device.</p>
+        <div class="plans" id="plans"></div>
+      </div>
+    </div>
+    <div class="wrap report">
+      <div class="sec keybox">
+        <h2>Have a key?</h2>
+        <p class="sub" id="key-status">After you pay you get a license key. Paste it here to switch on your plan in this browser.</p>
+        <form class="keyrow" id="key-form" novalidate>
+          <label class="sr" for="key-input">License key</label>
+          <input type="text" id="key-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="SIFT1....">
+          <button type="submit" class="btn primary">Activate</button>
+          <button type="button" class="btn ghost" id="key-remove" hidden>Remove key</button>
+        </form>
+        <p class="msg" id="key-msg" role="status" hidden></p>
+      </div>
+      <div class="sec">
+        <h2>Questions</h2>
+        <div>
+          <details><summary>Is my resume uploaded anywhere?</summary><p>No. Reading the file, matching and scoring all happen in your browser. Nothing you paste or upload is sent to a server, so it also works for confidential candidate files.</p></details>
+          <details><summary>How is the score worked out?</summary><p>Half of it is the skills the job asks for, weighted so that required skills count more than nice-to-have ones. The rest is the job's other key terms, resume quality checks (numbers in bullets, clear sections, contact details) and the experience and education asked for. Hiring software and recruiters differ, so treat the score as a guide.</p></details>
+          <details><summary>Can it guarantee a shortlist?</summary><p>No tool can. It shows the gaps a recruiter or applicant tracking system is likely to notice, so you can fix the true ones before you apply. Only add skills and numbers that are true.</p></details>
+          <details><summary>Does a key work on my other devices?</summary><p>A key switches on the plan in the browser where you paste it. You can paste the same key on your own phone and laptop. Please do not share it with other people.</p></details>
+          <details><summary>Colleges, companies and bulk use</summary><p id="faq-bulk">The Team plan ranks up to 500 resumes at a time and exports the results as a spreadsheet. Write to us for a quote, an invoice or payment by bank transfer.</p></details>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-policies" class="view" aria-labelledby="policies-title" hidden>
+    <div class="band">
+      <div class="wrap">
+        <h1 id="policies-title">Privacy, terms and refunds</h1>
+        <p class="lede">Short and plain. This page is part of the app.</p>
+      </div>
+    </div>
+    <div class="wrap report">
+      <div class="policy" id="policy"></div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap foot">
+  <div class="foot-in">
+    <span id="foot-brand">SiftCV runs in your browser. Resumes are never uploaded.</span>
+    <a href="#policies">Privacy, terms and refunds</a>
+  </div>
+</footer>
+
+<script src="js/config.js"></script>
+<script src="js/skills.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/license.js"></script>
+<script src="js/files.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

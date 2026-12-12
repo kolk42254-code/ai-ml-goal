@@ -1,0 +1,15 @@
+{
+  "name": "SiftCV resume match",
+  "short_name": "SiftCV",
+  "description": "Check how well a resume matches a job description. Runs in your browser; resumes are never uploaded.",
+  "start_url": "./#check",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1f4b",
+  "theme_color": "#0b1f4b",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
